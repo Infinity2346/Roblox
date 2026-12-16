@@ -148,8 +148,30 @@ jobs:
           cp "$outputs/app-x86_64-release.apk" dist/MRTT-x86_64.apk
           cp "$outputs/app-universal-release.apk" dist/MRTT-universal.apk
           apksigner="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          required_assets=(
+            assets/deploy.sh
+            assets/server-linux-amd64
+            assets/server-linux-arm64
+            assets/server-linux-armv7
+            assets/mdtt-server-linux-amd64
+            assets/mdtt-server-linux-arm64
+            assets/mdtt-server-linux-armv7
+          )
           for apk in dist/*.apk; do
-            "$apksigner" verify --verbose --print-certs "$apk"
+            verify_output=$("$apksigner" verify --verbose --print-certs "$apk")
+            printf '%s\n' "$verify_output"
+            for scheme in v1 v2 v3; do
+              grep -Eq "Verified using ${scheme} scheme.*: true" <<<"$verify_output" || {
+                  echo "ERROR: $apk is missing a valid $scheme signature" >&2
+                  exit 1
+                }
+            done
+            for asset in "${required_assets[@]}"; do
+              unzip -Z1 "$apk" | grep -Fxq "$asset" || {
+                echo "ERROR: $apk does not contain required $asset" >&2
+                exit 1
+              }
+            done
           done
           sha256sum dist/*.apk > dist/SHA256SUMS.txt
 

@@ -526,15 +526,29 @@ private suspend fun performDeploy(
         val adminTokenFile = File(staging, "mrtt-admin.token")
         val mdttFile = File(staging, "mdtt-server")
         try {
-            context.assets.open("deploy.sh").use { inp -> FileOutputStream(scriptFile).use { out -> inp.copyTo(out) } }
-            context.assets.open("server-linux-$serverArch").use { inp -> FileOutputStream(serverFile).use { out -> inp.copyTo(out) } }
+            fun extractAsset(assetName: String, destination: File) {
+                val available = context.assets.list("").orEmpty().toSet()
+                check(assetName in available) {
+                    "APK asset '$assetName' отсутствует. Доступные deploy assets: " +
+                        available.filter { it == "deploy.sh" || it.startsWith("server-linux-") || it.startsWith("mdtt-server-linux-") }.sorted().joinToString()
+                }
+                context.assets.open(assetName).use { input ->
+                    FileOutputStream(destination).use { output -> input.copyTo(output) }
+                }
+                check(destination.isFile && destination.length() > 0L) {
+                    "APK asset '$assetName' пуст или не скопирован"
+                }
+            }
+            extractAsset("deploy.sh", scriptFile)
+            extractAsset("server-linux-$serverArch", serverFile)
             if (dnsTunnelDomain.isNotBlank()) {
-                context.assets.open("mdtt-server-linux-$serverArch").use { inp -> FileOutputStream(mdttFile).use { out -> inp.copyTo(out) } }
+                extractAsset("mdtt-server-linux-$serverArch", mdttFile)
             }
             FileOutputStream(adminTokenFile).use { it.write(adminApiToken.toByteArray(Charsets.UTF_8)) }
         } catch (e: Exception) {
-            DeployManager.writeError("Assets extraction failed: ${e.message}")
-            status = "Ошибка: файлы не найдены в assets"
+            val detail = e.message ?: e.javaClass.simpleName
+            DeployManager.writeError("Assets extraction failed: $detail")
+            status = "Ошибка: не удалось извлечь ресурс APK: ${detail.take(220)}"
             return@withContext DeployResult(false, message = status)
         }
 
