@@ -140,12 +140,17 @@ jobs:
           set -euo pipefail
           bash gradlew :app:testDebugUnitTest :app:assembleRelease \
             -PtargetAbis=arm64-v8a,armeabi-v7a,x86_64 --no-daemon
+          ./app/src/main/assets/server-linux-amd64 --version
           outputs=app/build/outputs/apk/release
           mkdir -p dist
           cp "$outputs/app-arm64-v8a-release.apk" dist/MRTT-arm64-v8a.apk
           cp "$outputs/app-armeabi-v7a-release.apk" dist/MRTT-armeabi-v7a.apk
           cp "$outputs/app-x86_64-release.apk" dist/MRTT-x86_64.apk
           cp "$outputs/app-universal-release.apk" dist/MRTT-universal.apk
+          apksigner="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          for apk in dist/*.apk; do
+            "$apksigner" verify --verbose --print-certs "$apk"
+          done
           sha256sum dist/*.apk > dist/SHA256SUMS.txt
 
       - name: Publish APK downloads in GitHub Releases
@@ -156,11 +161,11 @@ jobs:
           set -euo pipefail
           tag="mrtt-2.6-build-${GITHUB_RUN_NUMBER}"
           cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
-          MRTT 2.6 preview build from this branch.
+          MRTT preview build from this branch.
 
-          Separate APKs are included for ARM 64-bit (arm64-v8a), ARM 32-bit (armeabi-v7a), x86_64, plus a universal APK and SHA256 checksums.
+          Separate APKs are included for ARM 64-bit (arm64-v8a), ARM 32-bit (armeabi-v7a), x86_64, plus a universal APK and SHA256 checksums. APK signing is verified with apksigner before publishing.
 
-          This prerelease is signed with the GitHub debug key because the production signing key is not available to this workflow. It is for testing and cannot update an installation signed with the production key.
+          The preview signing key is committed in this repository as requested. It is public and must not be reused for sensitive or production distribution.
           NOTES
           log_file="$RUNNER_TEMP/gh-release.log"
           if ! gh release create "$tag" dist/*.apk dist/SHA256SUMS.txt \

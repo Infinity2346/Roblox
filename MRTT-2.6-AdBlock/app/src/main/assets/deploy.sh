@@ -1254,7 +1254,7 @@ main() {
 
     chmod u+x -- "$UPLOAD_DIR/mrtt-server" || die "Не удалось подготовить новый бинарник"
     local binary_probe_status=0
-    if timeout 10 "$UPLOAD_DIR/mrtt-server" -h >>"$LOG_FILE" 2>&1; then
+    if timeout 10 "$UPLOAD_DIR/mrtt-server" --version >>"$LOG_FILE" 2>&1; then
         :
     else
         binary_probe_status=$?

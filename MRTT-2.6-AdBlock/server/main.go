@@ -68,7 +68,15 @@ func main() {
 	desired := flag.String("desired", "", "путь к JSON со списком паролей панели")
 	routingTemplate := flag.String("routing-template", "", "файл доменов для app_routing.template_domains")
 	flag.Int("max-passwords", 0, "совместимость с панелью; не ограничивает число паролей")
+	versionFlag := flag.Bool("version", false, "показать версию и завершить работу")
 	flag.Parse()
+	// Safe runtime probe used by the Android deploy script. Do not use -h as a
+	// health check: flag.Parse prints help but then main continues and starts
+	// the actual service, which may require root/network resources.
+	if *versionFlag {
+		fmt.Println("MRTT server 2.6.1")
+		return
+	}
 	if *warpMasqueFlag != "" {
 		if err := runWarpMasque(*warpMasqueFlag); err != nil {
 			log.Fatal(err)
