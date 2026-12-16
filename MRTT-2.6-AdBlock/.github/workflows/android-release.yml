@@ -1,0 +1,142 @@
+name: Android release
+
+on:
+  push:
+    branches: [dev, stable]
+  workflow_dispatch:
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-release:
+    name: Build signed release APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+
+      - name: Set up Java
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.26.x"
+          cache-dependency-path: |
+            go.sum
+            go_client/go.sum
+            mdtt/go.sum
+
+      - name: Install Android SDK packages
+        shell: bash
+        # SDK уже стоит на раннере ubuntu-24.04 ($ANDROID_HOME); сторонний
+        # android-actions/setup-android@v3 падал после перевода actions на
+        # Node 24 — ставим нужные пакеты штатным sdkmanager.
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
+          (yes || true) | "$sdkmanager" --licenses > /dev/null
+          "$sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Test Go server, transport and MDTT
+        run: |
+          go test ./server
+          (cd go_client && go test -ldflags=-checklinkname=0 ./...)
+          (cd mdtt && go test ./...)
+          bash -n app/src/main/assets/deploy.sh
+          bash -n app/src/main/assets/cascade-exit.sh
+
+      - name: Prepare signing key
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          umask 077
+          test -n "$KEYSTORE_BASE64"
+          test -n "$KEYSTORE_PASSWORD"
+          test -n "$KEY_ALIAS"
+          test -n "$KEY_PASSWORD"
+          keystore="$RUNNER_TEMP/mrtt-release.jks"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          printf '%s\n' \
+            "KEYSTORE_FILE=$keystore" \
+            "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" \
+            "KEY_ALIAS=$KEY_ALIAS" \
+            "KEY_PASSWORD=$KEY_PASSWORD" > local.properties
+
+      - name: Build release APKs
+        run: ./gradlew :app:testDebugUnitTest :app:assembleRelease -PtargetAbis=arm64-v8a,armeabi-v7a,x86_64 --no-daemon
+
+      - name: Verify and name APKs
+        shell: bash
+        run: |
+          mkdir -p dist
+          version="$(sed -nE 's/^ *versionName = "([^"]+)"/\1/p' app/build.gradle.kts)"
+          echo "APP_VERSION=$version" >> "$GITHUB_ENV"
+          found=0
+          for apk in app/build/outputs/apk/release/*.apk; do
+            test -f "$apk" || continue
+            build_tools="$ANDROID_HOME/build-tools/35.0.0"
+            certs=$("$build_tools/apksigner" verify --verbose --print-certs --min-sdk-version 24 --max-sdk-version 27 "$apk")
+            grep -Fxq 'Verified using v2 scheme (APK Signature Scheme v2): true' <<< "$certs"
+            grep -Fxq 'Signer #1 certificate SHA-256 digest: 1f447a2003bb809c20d7530c05766f5da68575799dd60d1f0fca25cea6ead26b' <<< "$certs"
+            android16=$("$build_tools/apksigner" verify --verbose --print-certs --min-sdk-version 36 --max-sdk-version 36 "$apk")
+            grep -Fxq 'Verified using v3 scheme (APK Signature Scheme v3): true' <<< "$android16"
+            grep -Fxq 'Signer #1 certificate SHA-256 digest: 1f447a2003bb809c20d7530c05766f5da68575799dd60d1f0fca25cea6ead26b' <<< "$android16"
+            "$build_tools/zipalign" -c -P 16 4 "$apk"
+            python3 - "$apk" <<'PY'
+          import struct
+          import sys
+          from zipfile import ZipFile
+
+          with ZipFile(sys.argv[1]) as apk:
+              for name in apk.namelist():
+                  if not name.startswith(("lib/arm64-v8a/", "lib/x86_64/")) or not name.endswith(".so"):
+                      continue
+                  elf = apk.read(name)
+                  if elf[:6] != b"\x7fELF\x02\x01":
+                      sys.exit(f"Unexpected ELF format: {name}")
+                  offset = struct.unpack_from("<Q", elf, 32)[0]
+                  size, count = struct.unpack_from("<HH", elf, 54)
+                  loads = [header for index in range(count)
+                           if (header := struct.unpack_from("<IIQQQQQQ", elf, offset + index * size))[0] == 1]
+                  if not loads or any(header[-1] < 16384 for header in loads):
+                      sys.exit(f"ELF LOAD segments require 16 KB alignment: {name}")
+          PY
+            badging=$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk")
+            code=$(sed -nE 's/^ *versionCode = ([0-9]+)$/\1/p' app/build.gradle.kts)
+            grep -q "^package: name='app.mrtt' versionCode='$code' " <<< "$badging"
+            base="$(basename "$apk")"
+            arch="${base#app-}"
+            arch="${arch%-release.apk}"
+            cp "$apk" "dist/MRTT-${arch}.apk"
+            found=1
+          done
+          test "$found" = 1
+          cd dist
+          sha256sum ./*.apk > SHA256SUMS.txt
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: MRTT-${{ env.APP_VERSION }}-signed
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7

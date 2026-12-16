@@ -1,0 +1,1289 @@
+package com.mrtt.client
+
+import android.content.Context
+import android.content.pm.PackageManager
+import androidx.datastore.preferences.core.MutablePreferences
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+class SettingsStore(context: Context) {
+    private val appContext = context.applicationContext
+    companion object {
+        const val DEFAULT_HTTP_PROBE = "https://www.google.com/generate_204"
+        /** Потоков в одной группе Go-клиента (workersPerGroup). */
+        const val WORKERS_PER_VK_GROUP = 10
+        const val MAX_VK_HASHES = 10
+        const val VK_ACCOUNT_MAX_WORKERS = MAX_VK_HASHES * WORKERS_PER_VK_GROUP
+        internal fun vkCallCount(workers: Int): Int = (workers.coerceIn(1, VK_ACCOUNT_MAX_WORKERS) - 1) / WORKERS_PER_VK_GROUP + 1
+        /** VK Teams создаёт отдельный звонок для каждой группы. */
+        const val TEAMS_MAX_WORKERS = 10 * WORKERS_PER_VK_GROUP
+
+        /** Стоит вместо хеша звонка там, где он обязателен (go_client/creds_teams.go). */
+        const val TEAMS_LINK_PLACEHOLDER = "vkteams"
+
+        /** Потоков в режиме VK Teams: кратно группе, от одной группы до [TEAMS_MAX_WORKERS]. */
+        fun teamsWorkers(requested: Int): Int =
+            requested.coerceIn(WORKERS_PER_VK_GROUP, TEAMS_MAX_WORKERS) /
+                WORKERS_PER_VK_GROUP * WORKERS_PER_VK_GROUP
+
+        /** Файл кэша кредов VK Teams (флаг -teams-cache Go-клиента). */
+        fun teamsCacheFile(context: Context): java.io.File =
+            java.io.File(context.filesDir, "teams_creds.json")
+
+        /** Потолок потоков Go-клиента (go_client/main.go, maxWorkers). */
+        const val MAX_TOTAL_WORKERS = 162
+
+        /** Макс. потоков: 27 на каждый хеш (1→27, 2→54 … 6→162). */
+        fun maxAnonymousWorkers(hashCount: Int): Int {
+            val n = hashCount.coerceIn(1, MAX_VK_HASHES)
+            return (n * WORKERS_PER_VK_GROUP * 3).coerceAtMost(MAX_TOTAL_WORKERS)
+        }
+
+        private val Context.dataStore by preferencesDataStore("settings")
+        private val PEER = stringPreferencesKey("peer")
+        private val VK_HASHES = stringPreferencesKey("vk_hashes")
+        private val GLOBAL_VK_HASHES = stringPreferencesKey("global_vk_hashes")
+        private val SECONDARY_VK_HASH = stringPreferencesKey("secondary_vk_hash")
+        private val WORKERS_PER_HASH = intPreferencesKey("workers_per_hash")
+        private val PROTOCOL = stringPreferencesKey("protocol")
+        private val LISTEN_PORT = intPreferencesKey("listen_port")
+        private val MANUAL_PORTS_ENABLED = booleanPreferencesKey("manual_ports_enabled")
+        private val SERVER_DTLS_PORT = intPreferencesKey("server_dtls_port")
+        private val SERVER_WG_PORT = intPreferencesKey("server_wg_port")
+        /** Экспериментально: RTP-obfs AEAD без DTLS (на сервере нужен -listen-direct). */
+        private val NO_DTLS_ENABLED = booleanPreferencesKey("no_dtls_enabled")
+        private val SRTP_MODE = stringPreferencesKey("srtp_mode")
+        private val SERVER_DIRECT_PORT = intPreferencesKey("server_direct_port")
+        /** Порт сервера для raw-IP режима (на сервере нужен -listen-raw). */
+        private val SERVER_RAW_PORT = intPreferencesKey("server_raw_port")
+        /** Старая настройка (TCP вместо UDP), читается для миграции в TURN_TRANSPORT. */
+        private val TURN_TCP_ENABLED = booleanPreferencesKey("turn_tcp_enabled")
+        /** Транспорт до TURN-relay VK: udp / tcp. Заменяет TURN_TCP_ENABLED. */
+        private val TURN_TRANSPORT = stringPreferencesKey("turn_transport")
+        /** Свои TURN-адреса вместо адресов VK: IP или IP:порт через запятую. */
+        private val TURN_HOSTS = stringPreferencesKey("turn_hosts")
+        private val SNI = stringPreferencesKey("sni")
+
+        private val DEPLOY_IP = stringPreferencesKey("deploy_ip")
+        private val DEPLOY_LOGIN = stringPreferencesKey("deploy_login")
+        private val DEPLOY_PASSWORD = stringPreferencesKey("deploy_password")
+        private val DEPLOY_PASSWORD_ENCRYPTED = stringPreferencesKey("deploy_password_encrypted")
+        private val DEPLOY_SSH_USE_KEY = booleanPreferencesKey("deploy_ssh_use_key")
+        private val DEPLOY_SSH_PRIVATE_KEY_ENCRYPTED = stringPreferencesKey("deploy_ssh_private_key_encrypted")
+        private val DEPLOY_SSH_PRIVATE_KEY = stringPreferencesKey("deploy_ssh_private_key") // legacy plaintext
+        private val DEPLOY_SSH_KEY_PASSPHRASE_ENCRYPTED = stringPreferencesKey("deploy_ssh_key_passphrase_encrypted")
+        private val DEPLOY_SSH_KEY_PASSPHRASE = stringPreferencesKey("deploy_ssh_key_passphrase") // legacy
+        private val DEPLOY_SSH_KEY_NAME = stringPreferencesKey("deploy_ssh_key_name")
+        private val DEPLOY_SSH_PORT = stringPreferencesKey("deploy_ssh_port")
+        private val DEPLOY_DNS1 = stringPreferencesKey("deploy_dns1")
+        private val DEPLOY_DNS2 = stringPreferencesKey("deploy_dns2")
+        private val EXCLUDED_APPS = stringPreferencesKey("excluded_apps")
+        private val APP_MODES = stringPreferencesKey("app_modes")
+        
+        private val DETAILED_LOGS = booleanPreferencesKey("detailed_logs")
+        
+        // ═══ Пароли и Управление ═══
+        private val CONNECTION_PASSWORD = stringPreferencesKey("connection_password")
+        private val CONNECTION_PASSWORD_ENCRYPTED = stringPreferencesKey("connection_password_encrypted")
+        /** Ключ диагностики сервера (dk= из ссылки) для текущего профиля. */
+        private val DIAG_KEY_ENCRYPTED = stringPreferencesKey("diag_key_encrypted")
+        private val DEPLOY_MAIN_PASSWORD = stringPreferencesKey("deploy_main_password")
+        private val DEPLOY_MAIN_PASSWORD_ENCRYPTED = stringPreferencesKey("deploy_main_password_encrypted")
+        private val DEPLOY_ADMIN_ID = stringPreferencesKey("deploy_admin_id")
+        private val DEPLOY_ADMIN_ID_ENCRYPTED = stringPreferencesKey("deploy_admin_id_encrypted")
+        private val DEPLOY_BOT_TOKEN = stringPreferencesKey("deploy_bot_token")
+        private val DEPLOY_BOT_TOKEN_ENCRYPTED = stringPreferencesKey("deploy_bot_token_encrypted")
+
+        // ═══ Captcha Solve Mode ═══
+        private val CAPTCHA_MODE = stringPreferencesKey("captcha_mode") // "auto", "wv", or "rjs"
+        private val CAPTCHA_SOLVE_METHOD = stringPreferencesKey("captcha_solve_method") // "manual" or "auto"
+        private val CAPTCHA_WBV_SOLVE_METHOD = stringPreferencesKey("captcha_wbv_solve_method") // "manual" or "auto"
+
+        private val VK_TEAMS_CREDS = booleanPreferencesKey("vk_teams_creds")
+        private val VK_AUTH_MODE = stringPreferencesKey("vk_auth_mode") // "account" or "anonymous"
+        private val VK_ANON_PATH = stringPreferencesKey("vk_anon_path") // "vkcalls" or "legacy"
+        private val GO_DNS_PRESET = stringPreferencesKey("go_dns_preset") // yandex/cloudflare/google/custom
+        /** Через какие DNS-серверы MDTT получает TURN: operator/yandex/google/cloudflare/custom. */
+        private val MDTT_DNS = stringPreferencesKey("mdtt_dns")
+        private val MDTT_DNS_CUSTOM = stringPreferencesKey("mdtt_dns_custom")
+        // DNS выбранного профиля, копируются при его выборе; пусто — как в настройках.
+        private val PROFILE_GO_DNS = stringPreferencesKey("current_profile_go_dns")
+        private val PROFILE_MDTT_DNS = stringPreferencesKey("current_profile_mdtt_dns")
+        private val GO_DNS_CUSTOM = stringPreferencesKey("go_dns_custom")
+        private val GO_DNS_DOH_CUSTOM = stringPreferencesKey("go_dns_doh_custom")
+        private val OBFS_MODE = stringPreferencesKey("obfs_mode") // "audio" or "video"
+        private val INTERFACE_ROLE = stringPreferencesKey("interface_role") // "user" or "admin"
+        
+        // ═══ VPN Exclusions Mode ═══
+        private val IS_WHITELIST = booleanPreferencesKey("is_whitelist")
+        private val ROUTE_WHITELIST = booleanPreferencesKey("route_whitelist")
+        private val ADDRESS_WHITELIST = booleanPreferencesKey("address_whitelist")
+        private val SPLIT_TUNNEL_WHITELIST_MIGRATED = booleanPreferencesKey("split_tunnel_whitelist_migrated")
+        /** Обход VPN: IP/CIDR/wildcard/домены, по одному на строку. */
+        private val BYPASS_ROUTES = stringPreferencesKey("bypass_routes")
+
+        // ═══ Theme Mode ═══
+        private val THEME_MODE = stringPreferencesKey("theme_mode") // "system", "light", "dark"
+        private val IS_DYNAMIC_COLOR = booleanPreferencesKey("is_dynamic_color")
+        private val THEME_PALETTE = stringPreferencesKey("theme_palette")
+
+        val CURRENT_PROFILE_ID = stringPreferencesKey("current_profile_id")
+        val CURRENT_PROFILE_NAME = stringPreferencesKey("current_profile_name")
+
+        private val UPDATE_LAST_CHECK_AT = longPreferencesKey("update_last_check_at")
+        private val UPDATE_LATEST_VERSION = stringPreferencesKey("update_latest_version")
+        private val UPDATE_LAST_ERROR = stringPreferencesKey("update_last_error")
+        private val UPDATE_CHECK_INTERVAL_HOURS = intPreferencesKey("update_check_interval_hours")
+        private val UPDATE_POSTPONE_UNTIL = longPreferencesKey("update_postpone_until")
+        private val UPDATE_POSTPONE_VERSION = stringPreferencesKey("update_postpone_version")
+        private val INCLUDE_BETA_UPDATES = booleanPreferencesKey("include_beta_updates")
+        private val SUPPORT_NOTICE_SHOWN_VERSION_CODE = intPreferencesKey("support_notice_shown_version_code")
+
+        /** versionCode, при первом запуске которого показывается экран поддержки (донат + канал). */
+        const val SUPPORT_NOTICE_VERSION_CODE = 28
+
+        // ═══ Поведение ═══
+        private val AUTO_SWITCH_TO_LOGS = booleanPreferencesKey("auto_switch_to_logs")
+        private val STOP_ON_WIFI = booleanPreferencesKey("stop_on_wifi")
+        /** Автоперерезолв доменов обхода и reload WG при смене IP. */
+        private val BYPASS_AUTO_REFRESH = booleanPreferencesKey("bypass_auto_refresh")
+        private val CONNECTION_PIPELINE_ENABLED = booleanPreferencesKey("connection_pipeline_enabled")
+        private val SORT_PROFILES_BY_PING = booleanPreferencesKey("sort_profiles_by_ping")
+        /** vpn = Android VpnService; socks = локальный SOCKS5 без VPN. */
+        private val CONNECTION_MODE = stringPreferencesKey("connection_mode")
+        private val SOCKS_PORT = intPreferencesKey("socks_port")
+        private val SOCKS_AUTH_ENABLED = booleanPreferencesKey("socks_auth_enabled")
+        private val SOCKS_USERNAME = stringPreferencesKey("socks_username")
+        private val SOCKS_PASSWORD = stringPreferencesKey("socks_password")
+        private val SOCKS_PASSWORD_ENCRYPTED = stringPreferencesKey("socks_password_encrypted")
+        /** -1 = выкл, 0 = при каждом открытии, иначе интервал в часах (6/12/24). */
+        private val SUB_AUTO_REFRESH_HOURS = intPreferencesKey("sub_auto_refresh_hours")
+
+        const val SUB_AUTO_REFRESH_NEVER = -1
+        const val SUB_AUTO_REFRESH_EVERY_OPEN = 0
+        const val DEFAULT_SUB_AUTO_REFRESH_HOURS = 12
+        const val DEFAULT_SOCKS_PORT = 1080
+        const val CONNECTION_MODE_VPN = "vpn"
+        const val CONNECTION_MODE_SOCKS = "socks"
+        /** rawtun = сырые IP-пакеты напрямую в go_client через TUN-fd, вообще без WireGuard. */
+        const val CONNECTION_MODE_RAWTUN = "rawtun"
+
+        private val HAS_SEEN_WELCOME_DIALOG = booleanPreferencesKey("has_seen_welcome_dialog")
+        private val LAST_SEEN_VERSION_CODE = intPreferencesKey("last_seen_version_code")
+
+        /** versionCode, при первом запуске после которого включается VKCalls у всех. */
+        const val VKCALLS_FORCE_MIGRATION_VERSION = 23
+
+        private val migrationMutex = Mutex()
+        private val migrationReady = CompletableDeferred<Unit>()
+        @Volatile
+        private var migrationStarted = false
+
+        /** Нормализованный путь VK для Go-клиента. */
+        fun normalizeVkAnonPath(path: String?): String {
+            return if (path.equals("legacy", ignoreCase = true)) "legacy" else "vkcalls"
+        }
+
+        const val TURN_TRANSPORT_UDP = "udp"
+        const val TURN_TRANSPORT_TCP = "tcp"
+        /** "tls" из прошлой сборки становится TCP: VK не поддерживает TURN по TLS. */
+        fun normalizeTurnTransport(transport: String?): String {
+            return when {
+                transport.equals(TURN_TRANSPORT_TCP, ignoreCase = true) -> TURN_TRANSPORT_TCP
+                transport.equals("tls", ignoreCase = true) -> TURN_TRANSPORT_TCP
+                else -> TURN_TRANSPORT_UDP
+            }
+        }
+
+        /** Оставляет в списке своих TURN-адресов только символы адресов и разделители. */
+        fun sanitizeTurnHosts(input: String): String {
+            return input.filter { it.isLetterOrDigit() || it in ".:-[],; " }.take(512)
+        }
+
+        fun normalizeObfsMode(mode: String?): String {
+            return when {
+                mode.equals("video", ignoreCase = true) -> "video"
+                mode.equals("audio", ignoreCase = true) -> "audio"
+                else -> "unified"
+            }
+        }
+
+        fun normalizeConnectionMode(mode: String?): String {
+            return when {
+                mode.equals(CONNECTION_MODE_SOCKS, ignoreCase = true) -> CONNECTION_MODE_SOCKS
+                mode.equals(CONNECTION_MODE_RAWTUN, ignoreCase = true) -> CONNECTION_MODE_RAWTUN
+                else -> CONNECTION_MODE_VPN
+            }
+        }
+
+        fun normalizeSocksPort(port: Int): Int = port.coerceIn(1, 65535)
+
+        fun socksListenAddress(port: Int): String = "127.0.0.1:${normalizeSocksPort(port)}"
+
+        fun obfsModeDisplay(mode: String): String {
+            return when (normalizeObfsMode(mode)) {
+                "video" -> "Видеозвонок (H.264)"
+                "unified" -> "Аудио + видео (Opus + H.264)"
+                else -> "Аудиозвонок (Opus)"
+            }
+        }
+
+        /** DNS для Go-резолвера (login.vk.ru, api.vk.me). */
+        fun normalizeGoDnsPreset(preset: String?): String {
+            return when (preset?.trim()?.lowercase()) {
+                "yandex", "cloudflare", "google", "custom", "operator",
+                "doh-yandex", "doh-cloudflare", "doh-google", "doh-custom" -> preset.trim().lowercase()
+                else -> "operator"
+            }
+        }
+
+        fun isDohGoDnsPreset(preset: String?): Boolean {
+            return normalizeGoDnsPreset(preset).startsWith("doh")
+        }
+
+        fun mdttResolversFor(preset: String, custom: String = ""): String = when (preset) {
+            "yandex" -> "77.88.8.8,77.88.8.1"
+            "google" -> "8.8.8.8,8.8.4.4"
+            "cloudflare" -> "1.1.1.1,1.0.0.1"
+            "custom" -> normalizeCustomDns(custom)
+            "doh-yandex" -> "https://common.dot.dns.yandex.net/dns-query"
+            "doh-cloudflare" -> "https://cloudflare-dns.com/dns-query"
+            "doh-google" -> "https://dns.google/dns-query"
+            else -> ""
+        }
+
+        /** DNS MDTT из профиля: operator, yandex, google, cloudflare или custom:IP,IP. */
+        fun profileMdttResolvers(code: String): String {
+            val value = code.trim()
+            return if (value.startsWith("custom:", ignoreCase = true)) normalizeCustomDns(value.substringAfter(':'))
+            else if (value.startsWith("doh:", ignoreCase = true)) normalizeGoDnsDohUrls(value.substringAfter(':'))
+            else mdttResolversFor(value.lowercase())
+        }
+
+        /** DNS для VK из профиля в виде аргумента -go-dns; null — непригодное значение, берётся из настроек. */
+        fun profileGoDnsArg(code: String): String? {
+            val value = code.trim()
+            return when {
+                value.isEmpty() -> null
+                value.startsWith("custom:", ignoreCase = true) ->
+                    normalizeCustomDns(value.substringAfter(':')).takeIf(String::isNotBlank)?.let { "custom:$it" }
+                value.startsWith("doh:", ignoreCase = true) ->
+                    normalizeGoDnsDohUrls(value.substringAfter(':')).takeIf(String::isNotBlank)?.let { "doh:$it" }
+                value.lowercase() in listOf("yandex", "cloudflare", "google", "operator", "doh-yandex", "doh-cloudflare", "doh-google") -> value.lowercase()
+                else -> null
+            }
+        }
+
+        fun normalizeGoDnsServers(raw: String?): String {
+            if (raw.isNullOrBlank()) return ""
+            return raw.split(",", " ", "\n", ";")
+                .map { it.trim() }
+                .filter { it.matches(Regex("""\d{1,3}(?:\.\d{1,3}){3}""")) }
+                .distinct()
+                .joinToString(",")
+        }
+
+        fun normalizeCustomDns(raw: String): String = raw.split(Regex("[,;\\s]+")).mapNotNull { value ->
+            if (value.isBlank()) return@mapNotNull null
+            if (value.startsWith("https://", ignoreCase = true)) {
+                return@mapNotNull normalizeGoDnsDohUrls(value).takeIf(String::isNotBlank)
+            }
+            if (!value.contains("://") && value.count { it == ':' } > 1 && !value.startsWith("[")) {
+                return@mapNotNull value.takeIf { runCatching { java.net.URI("udp://[$it]").host != null }.getOrDefault(false) }
+            }
+            runCatching {
+                val explicit = value.contains("://")
+                val uri = java.net.URI(if (explicit) value else "udp://$value")
+                value.takeIf { uri.scheme.lowercase() in listOf("udp", "tcp", "tls") &&
+                    uri.host != null && uri.userInfo == null && uri.port in -1..65535 && uri.port != 0 &&
+                    (explicit || ':' in uri.host || normalizeGoDnsServers(uri.host).isNotBlank()) &&
+                    uri.rawPath.isNullOrEmpty() && uri.rawQuery == null && uri.rawFragment == null }
+            }.getOrNull()
+        }.distinct().take(8).joinToString(",")
+
+        fun normalizeGoDnsDohUrls(raw: String?): String {
+            if (raw.isNullOrBlank()) return ""
+            return raw.split(",", "\n", ";")
+                .mapNotNull { normalizeGoDnsDohUrlSingle(it) }
+                .distinct()
+                .joinToString(",")
+        }
+
+        private fun normalizeGoDnsDohUrlSingle(raw: String): String? {
+            val trimmed = raw.trim()
+            if (!trimmed.startsWith("https://", ignoreCase = true)) return null
+            return try {
+                val url = java.net.URL(trimmed)
+                if (url.host.isNullOrBlank()) return null
+                val path = url.path.trim('/')
+                if (path.isEmpty()) trimmed.trimEnd('/') + "/dns-query" else trimmed
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        data class GoDnsDisplay(
+            val preset: String,
+            val title: String,
+            val servers: List<String>,
+        )
+
+        fun goDnsDisplay(preset: String, customRaw: String = ""): GoDnsDisplay {
+            return when (normalizeGoDnsPreset(preset)) {
+                "cloudflare" -> GoDnsDisplay("cloudflare", "Cloudflare", listOf("1.1.1.1", "1.0.0.1"))
+                "google" -> GoDnsDisplay("google", "Google DNS", listOf("8.8.8.8", "8.8.4.4"))
+                "doh-yandex" -> GoDnsDisplay("doh-yandex", "Яндекс DoH", listOf("common.dot.dns.yandex.net"))
+                "doh-cloudflare" -> GoDnsDisplay("doh-cloudflare", "Cloudflare DoH", listOf("cloudflare-dns.com"))
+                "doh-google" -> GoDnsDisplay("doh-google", "Google DoH", listOf("dns.google"))
+                "doh-custom" -> {
+                    val urls = normalizeGoDnsDohUrls(customRaw)
+                        .split(",")
+                        .filter { it.isNotEmpty() }
+                    GoDnsDisplay("doh-custom", "Свой DoH", urls)
+                }
+                "custom" -> {
+                    val servers = normalizeGoDnsServers(customRaw)
+                        .split(",")
+                        .filter { it.isNotEmpty() }
+                    GoDnsDisplay("custom", "Свой DNS", servers)
+                }
+                // Адреса берутся у текущей сети в момент подключения (NetworkDns).
+                "operator" -> GoDnsDisplay("operator", "Операторский DNS", emptyList())
+                else -> GoDnsDisplay("yandex", "Яндекс DNS", listOf("77.88.8.8", "77.88.8.1"))
+            }
+        }
+
+        fun goDnsDisplayFromArg(arg: String): GoDnsDisplay {
+            val trimmed = arg.trim()
+            return when {
+                trimmed.startsWith("custom:", ignoreCase = true) ->
+                    goDnsDisplay("custom", trimmed.removePrefix("custom:").removePrefix("CUSTOM:"))
+                trimmed.startsWith("doh:", ignoreCase = true) ->
+                    goDnsDisplay("doh-custom", trimmed.removePrefix("doh:").removePrefix("DOH:"))
+                else -> goDnsDisplay(trimmed)
+            }
+        }
+
+        suspend fun resolveGoDnsArg(context: Context): String {
+            awaitMigrations(context)
+            val store = SettingsStore(context)
+            return store.resolveGoDnsArg()
+        }
+
+        suspend fun awaitMigrations(context: Context) {
+            if (!migrationStarted) {
+                SettingsStore(context.applicationContext)
+            }
+            migrationReady.await()
+        }
+
+        suspend fun resolveVkAnonPath(context: Context): String {
+            awaitMigrations(context)
+            return normalizeVkAnonPath(SettingsStore(context).vkAnonPath.first())
+        }
+
+        private fun scheduleMigrations(store: SettingsStore) {
+            if (migrationStarted) return
+            synchronized(this) {
+                if (migrationStarted) return
+                migrationStarted = true
+                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                    migrationMutex.withLock {
+                        try {
+                            store.migrateSecretsToKeystore()
+                            store.migrateLegacyWhitelistMode()
+                            store.runVersionMigrations()
+                            store.migrateMrttProfiles()
+                        } finally {
+                            if (!migrationReady.isCompleted) {
+                                migrationReady.complete(Unit)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private val dataStore = appContext.dataStore
+    private val secureStore = SecureStringStore(appContext)
+
+    init {
+        scheduleMigrations(this)
+    }
+
+    val peer: Flow<String> = dataStore.data.map { it[PEER] ?: "" }
+    val vkHashes: Flow<String> = dataStore.data.map { it[VK_HASHES] ?: "" }
+    val globalVkHashes: Flow<String> = appContext.dataStore.data.map { it[GLOBAL_VK_HASHES] ?: "" }
+    val secondaryVkHash: Flow<String> = appContext.dataStore.data.map { it[SECONDARY_VK_HASH] ?: "" }
+    val workersPerHash: Flow<Int> = dataStore.data.map { it[WORKERS_PER_HASH] ?: 9 }
+    val protocol: Flow<String> = dataStore.data.map { it[PROTOCOL] ?: "udp" }
+    val listenPort: Flow<Int> = dataStore.data.map { it[LISTEN_PORT] ?: 9000 }
+    val manualPortsEnabled: Flow<Boolean> = dataStore.data.map { it[MANUAL_PORTS_ENABLED] ?: false }
+    val serverDtlsPort: Flow<Int> = dataStore.data.map { it[SERVER_DTLS_PORT] ?: 56000 }
+    val serverWgPort: Flow<Int> = dataStore.data.map { it[SERVER_WG_PORT] ?: 56001 }
+    /** Требует сервер с флагом -listen-direct и совместимую версию сервера. */
+    val noDtlsEnabled: Flow<Boolean> = dataStore.data.map { it[NO_DTLS_ENABLED] ?: false }
+    val serverDirectPort: Flow<Int> = dataStore.data.map { it[SERVER_DIRECT_PORT] ?: 56002 }
+    val serverRawPort: Flow<Int> = dataStore.data.map { it[SERVER_RAW_PORT] ?: 56003 }
+    /**
+     * Транспорт до TURN-relay VK. Пока пользователь не выбрал явно — берётся из
+     * старой настройки TURN_TCP_ENABLED (по умолчанию UDP).
+     */
+    val turnTransport: Flow<String> = dataStore.data.map { prefs ->
+        prefs[TURN_TRANSPORT]?.let { normalizeTurnTransport(it) }
+            ?: if (prefs[TURN_TCP_ENABLED] ?: false) TURN_TRANSPORT_TCP else TURN_TRANSPORT_UDP
+    }
+
+    internal data class TransportScreenState(
+        val profileId: String = "",
+        val endpoint: String = "",
+        val srtp: String = "auto",
+        val turn: String = TURN_TRANSPORT_UDP,
+        val workers: Int = 9,
+        val vkWorkers: Int? = null,
+        val maxWorkers: Int? = null,
+        val preferredProvider: String? = null,
+    )
+
+    private fun transportProviderKey(profileId: String) = stringPreferencesKey("preferred_provider_$profileId")
+
+    internal fun transportProvider(profileId: String): Flow<String?> = dataStore.data.map {
+        it[transportProviderKey(profileId)]
+    }
+
+    internal suspend fun saveTransportProvider(profileId: String, provider: String) {
+        require(provider == "vk" || provider == "max")
+        dataStore.edit { it[transportProviderKey(profileId)] = provider }
+    }
+
+    private fun serverProviderKey(profileId: String) = stringPreferencesKey("server_provider_$profileId")
+
+    /** Выбор сервера перекрывает ручной, только когда сам сервер его сменил. */
+    internal suspend fun adoptServerProvider(profileId: String, provider: String) {
+        require(provider == "vk" || provider == "max")
+        dataStore.edit {
+            if (it[serverProviderKey(profileId)] != provider) {
+                it[serverProviderKey(profileId)] = provider
+                it[transportProviderKey(profileId)] = provider
+            }
+        }
+    }
+
+    private fun readSrtpMode(prefs: androidx.datastore.preferences.core.Preferences): String = when (prefs[SRTP_MODE]) {
+        "wrap", "wrap-srtp" -> "wrap"
+        "dtls", "dtls-srtp" -> "dtls"
+        else -> "auto"
+    }
+
+    internal val nativeSrtpMode = dataStore.data.map(::readSrtpMode)
+
+    internal suspend fun saveNativeSrtpMode(mode: String) {
+        require(mode in setOf("auto", "dtls", "wrap"))
+        dataStore.edit { it[SRTP_MODE] = mode }
+    }
+
+    internal suspend fun saveNativePort(port: Int) {
+        require(port in 1..65535)
+        dataStore.edit { it[SERVER_DTLS_PORT] = port }
+    }
+
+    internal val transportScreenState = dataStore.data.map { prefs ->
+        val peer = prefs[PEER].orEmpty()
+        val manual = prefs[MANUAL_PORTS_ENABLED] ?: false
+        val endpoint = if (peer.isBlank()) "" else PeerAddress.ensurePort(peer, if (manual) prefs[SERVER_DTLS_PORT] ?: 56000 else 56000)
+        val profileId = prefs[CURRENT_PROFILE_ID].orEmpty()
+        TransportScreenState(profileId, endpoint, readSrtpMode(prefs),
+            prefs[TURN_TRANSPORT]?.let(::normalizeTurnTransport)
+                ?: if (prefs[TURN_TCP_ENABLED] ?: false) TURN_TRANSPORT_TCP else TURN_TRANSPORT_UDP,
+            prefs[WORKERS_PER_HASH] ?: 9, prefs[transportWorkersKey(profileId, "vk")],
+            prefs[transportWorkersKey(profileId, "max")], prefs[transportProviderKey(profileId)])
+    }
+    val turnHosts: Flow<String> = dataStore.data.map { it[TURN_HOSTS] ?: "" }
+    val sni: Flow<String> = dataStore.data.map { it[SNI] ?: "" }
+
+    val deployIp: Flow<String> = dataStore.data.map { it[DEPLOY_IP] ?: "" }
+    val deployLogin: Flow<String> = dataStore.data.map { it[DEPLOY_LOGIN] ?: "" }
+    val deployPassword: Flow<String> = dataStore.data.map {
+        readSecret(it, DEPLOY_PASSWORD_ENCRYPTED, DEPLOY_PASSWORD)
+    }
+    val deploySshUseKey: Flow<Boolean> = dataStore.data.map { it[DEPLOY_SSH_USE_KEY] ?: false }
+    val deploySshPrivateKey: Flow<String> = dataStore.data.map {
+        readSecret(it, DEPLOY_SSH_PRIVATE_KEY_ENCRYPTED, DEPLOY_SSH_PRIVATE_KEY)
+    }
+    val deploySshKeyPassphrase: Flow<String> = dataStore.data.map {
+        readSecret(it, DEPLOY_SSH_KEY_PASSPHRASE_ENCRYPTED, DEPLOY_SSH_KEY_PASSPHRASE)
+    }
+    val deploySshKeyName: Flow<String> = dataStore.data.map { it[DEPLOY_SSH_KEY_NAME] ?: "" }
+    val deploySshPort: Flow<String> = dataStore.data.map { it[DEPLOY_SSH_PORT] ?: "" }
+    val deployDns1: Flow<String> = dataStore.data.map { it[DEPLOY_DNS1] ?: "1.1.1.1" }
+    val deployDns2: Flow<String> = dataStore.data.map { it[DEPLOY_DNS2] ?: "1.0.0.1" }
+    
+    val excludedApps: Flow<String> = dataStore.data.map { it[EXCLUDED_APPS] ?: "" }
+    val appModes: Flow<String> = dataStore.data.map { it[APP_MODES] ?: "" }
+    
+    val detailedLogs: Flow<Boolean> = dataStore.data.map { it[DETAILED_LOGS] ?: false }
+    
+    // ═══ Пароли и Управление ═══
+    val connectionPassword: Flow<String> = dataStore.data.map {
+        readSecret(it, CONNECTION_PASSWORD_ENCRYPTED, CONNECTION_PASSWORD)
+    }
+    val diagKey: Flow<String> = dataStore.data.map {
+        readSecret(it, DIAG_KEY_ENCRYPTED, DIAG_KEY_ENCRYPTED)
+    }
+    val deployAdminId: Flow<String> = dataStore.data.map {
+        readSecret(it, DEPLOY_ADMIN_ID_ENCRYPTED, DEPLOY_ADMIN_ID)
+    }
+    val deployBotToken: Flow<String> = dataStore.data.map {
+        readSecret(it, DEPLOY_BOT_TOKEN_ENCRYPTED, DEPLOY_BOT_TOKEN)
+    }
+
+    // ═══ Captcha Solve Mode ═══
+    val captchaMode: Flow<String> = dataStore.data.map { it[CAPTCHA_MODE] ?: "auto" }
+    val captchaSolveMethod: Flow<String> = dataStore.data.map { it[CAPTCHA_SOLVE_METHOD] ?: "auto" }
+    val vkAuthMode: Flow<String> = kotlinx.coroutines.flow.flowOf("account")
+    /**
+     * TURN-креды через VK Teams: без ссылки на звонок и аккаунта VK. Основной
+     * способ; false — свой аккаунт VK.
+     */
+    val vkTeamsCreds: Flow<Boolean> = dataStore.data.map { it[VK_TEAMS_CREDS] ?: true }
+    val vkAnonPath: Flow<String> = dataStore.data.map { it[VK_ANON_PATH] ?: "vkcalls" }
+    val goDnsPreset: Flow<String> = dataStore.data.map { normalizeGoDnsPreset(it[GO_DNS_PRESET]) }
+    val goDnsCustom: Flow<String> = dataStore.data.map { it[GO_DNS_CUSTOM] ?: "" }
+    val mdttDns: Flow<String> = dataStore.data.map { it[MDTT_DNS] ?: "operator" }
+    val mdttDnsCustom: Flow<String> = dataStore.data.map { it[MDTT_DNS_CUSTOM] ?: "" }
+
+    suspend fun saveMdttDns(preset: String, custom: String? = null) {
+        dataStore.edit { prefs ->
+            prefs[MDTT_DNS] = normalizeGoDnsPreset(preset)
+            if (custom != null) prefs[MDTT_DNS_CUSTOM] = normalizeCustomDns(custom)
+        }
+    }
+
+    /**
+     * DNS-серверы для MDTT через запятую; пусто — DNS текущей сети и Яндекс
+     * (сеть оператора пропускает свой DNS даже в белых списках).
+     */
+    suspend fun mdttResolvers(): String {
+        dataStore.data.first()[PROFILE_MDTT_DNS]?.takeIf(String::isNotBlank)?.let { return profileMdttResolvers(it) }
+        return globalMdttResolvers()
+    }
+
+    suspend fun globalMdttResolvers(): String = mdttResolversFor(mdttDns.first(), mdttDnsCustom.first())
+
+    suspend fun saveProfileDns(goDns: String, mdttDns: String) {
+        dataStore.edit { prefs ->
+            if (goDns.isBlank()) prefs.remove(PROFILE_GO_DNS) else prefs[PROFILE_GO_DNS] = goDns.trim()
+            if (mdttDns.isBlank()) prefs.remove(PROFILE_MDTT_DNS) else prefs[PROFILE_MDTT_DNS] = mdttDns.trim()
+        }
+    }
+    val goDnsDohCustom: Flow<String> = dataStore.data.map { it[GO_DNS_DOH_CUSTOM] ?: "" }
+    val obfsMode: Flow<String> = dataStore.data.map { normalizeObfsMode(it[OBFS_MODE]) }
+    /** "admin" показывает вкладку Деплой; "user" скрывает. По умолчанию admin. */
+    val interfaceRole: Flow<String> = dataStore.data.map {
+        if ((it[INTERFACE_ROLE] ?: "admin").equals("user", ignoreCase = true)) "user" else "admin"
+    }
+    val captchaWbvSolveMethod: Flow<String> = dataStore.data.map { it[CAPTCHA_WBV_SOLVE_METHOD] ?: "auto" }
+
+    // ═══ VPN Exclusions Mode ═══
+    val isWhitelist: Flow<Boolean> = dataStore.data.map { it[IS_WHITELIST] ?: false }
+    /** ЧС — домены из списка идут мимо VPN; БС — через VPN идут только они. */
+    val routeWhitelist: Flow<Boolean> = dataStore.data.map { it[ROUTE_WHITELIST] ?: false }
+    /** ЧС/БС отдельно для IP-адресов, чтобы не зависеть от режима доменов и приложений. */
+    val addressWhitelist: Flow<Boolean> = dataStore.data.map { it[ADDRESS_WHITELIST] ?: false }
+    val bypassRoutes: Flow<String> = dataStore.data.map { it[BYPASS_ROUTES] ?: "" }
+
+    // ═══ Theme Mode ═══
+    val hasSeenWelcomeDialog: Flow<Boolean> = dataStore.data
+        .map { preferences ->
+            preferences[HAS_SEEN_WELCOME_DIALOG] ?: false
+        }
+
+    suspend fun saveHasSeenWelcomeDialog(hasSeen: Boolean) {
+        dataStore.edit { preferences ->
+            preferences[HAS_SEEN_WELCOME_DIALOG] = hasSeen
+        }
+    }
+
+    val themeMode: Flow<String> = dataStore.data.map { it[THEME_MODE] ?: "system" }
+    val isDynamicColor: Flow<Boolean> = dataStore.data.map { it[IS_DYNAMIC_COLOR] ?: false }
+    val themePalette: Flow<String> = dataStore.data.map { it[THEME_PALETTE] ?: "mrtt" }
+
+    val currentProfileId: Flow<String> = dataStore.data.map { it[CURRENT_PROFILE_ID] ?: "" }
+
+    private suspend fun migrateMrttProfiles() {
+        val migratedKey = booleanPreferencesKey("mrtt_go_profiles_migrated")
+        val snapshot = dataStore.data.first()
+        if (snapshot[migratedKey] == true) return
+        val legacy = snapshot[stringPreferencesKey("connection_profiles")] ?: return
+        val array = runCatching { org.json.JSONArray(legacy) }.getOrNull() ?: return
+        val oldActive = snapshot[stringPreferencesKey("active_connection_profile")]
+        val profiles = ProfilesStore(appContext)
+        val existing = profiles.profiles.first().map { it.id }.toMutableSet()
+        for (index in 0 until array.length()) {
+            val item = array.optJSONObject(index) ?: continue
+            val link = item.optString("link")
+            val imported = LegacyMrttLink.importProfile(link) ?: continue
+            val id = item.optString("id").takeIf { it.matches(Regex("[A-Za-z0-9_-]{1,128}")) }
+                ?: java.util.UUID.nameUUIDFromBytes(link.toByteArray(Charsets.UTF_8)).toString()
+            if (id in existing) continue
+            val group = item.optString("group").takeIf(String::isNotBlank)?.let {
+                profiles.resolveGroupIdForImport(it)
+            }.orEmpty()
+            profiles.saveProfile(imported.copy(id = id, name = item.optString("name").ifBlank { imported.name }, groupId = group))
+            existing.add(id)
+        }
+        if (oldActive != null && oldActive in existing && currentProfileId.first().isBlank()) {
+            profiles.applyProfile(appContext, oldActive)
+        }
+        dataStore.edit { it[migratedKey] = true }
+    }
+    val currentProfileName: Flow<String> = dataStore.data.map { it[CURRENT_PROFILE_NAME] ?: "" }
+
+    val updateLastCheckAt: Flow<Long> = dataStore.data.map { it[UPDATE_LAST_CHECK_AT] ?: 0L }
+    val updateLatestVersion: Flow<String> = dataStore.data.map { it[UPDATE_LATEST_VERSION] ?: "" }
+    val updateLastError: Flow<String> = dataStore.data.map { it[UPDATE_LAST_ERROR] ?: "" }
+    val updateCheckIntervalHours: Flow<Int> = dataStore.data.map { it[UPDATE_CHECK_INTERVAL_HOURS] ?: 24 }
+    val updatePostponeUntil: Flow<Long> = dataStore.data.map { it[UPDATE_POSTPONE_UNTIL] ?: 0L }
+    val updatePostponeVersion: Flow<String> = dataStore.data.map { it[UPDATE_POSTPONE_VERSION] ?: "" }
+    val includeBetaUpdates: Flow<Boolean> = dataStore.data.map { it[INCLUDE_BETA_UPDATES] ?: false }
+    val supportNoticeShownVersionCode: Flow<Int> = dataStore.data.map { it[SUPPORT_NOTICE_SHOWN_VERSION_CODE] ?: 0 }
+
+    // ═══ Поведение ═══
+    val autoSwitchToLogs: Flow<Boolean> = dataStore.data.map { it[AUTO_SWITCH_TO_LOGS] ?: true }
+    val stopOnWifi: Flow<Boolean> = dataStore.data.map { it[STOP_ON_WIFI] ?: false }
+    /** Периодический перерезолв доменов обхода. По умолчанию включён. */
+    val bypassAutoRefresh: Flow<Boolean> = dataStore.data.map { it[BYPASS_AUTO_REFRESH] ?: true }
+    /** Схема этапов подключения на вкладке «Логи». По умолчанию включена. */
+    val connectionPipelineEnabled: Flow<Boolean> = kotlinx.coroutines.flow.flowOf(true)
+    val httpProbeUrl: Flow<String> = dataStore.data.map { it[stringPreferencesKey("http_probe_url")] ?: DEFAULT_HTTP_PROBE }
+    suspend fun saveHttpProbeUrl(url: String) {
+        dataStore.edit { it[stringPreferencesKey("http_probe_url")] = url }
+    }
+
+    val hideProfileAddress: Flow<Boolean> = dataStore.data.map { it[booleanPreferencesKey("hide_profile_address")] ?: false }
+
+    suspend fun saveHideProfileAddress(enabled: Boolean) {
+        dataStore.edit { it[booleanPreferencesKey("hide_profile_address")] = enabled }
+    }
+    val sortProfilesByPing: Flow<Boolean> = dataStore.data.map { it[SORT_PROFILES_BY_PING] ?: false }
+    val connectionMode: Flow<String> = dataStore.data.map { normalizeConnectionMode(it[CONNECTION_MODE]) }
+    val socksPort: Flow<Int> = dataStore.data.map { normalizeSocksPort(it[SOCKS_PORT] ?: DEFAULT_SOCKS_PORT) }
+    val socksAuthEnabled: Flow<Boolean> = dataStore.data.map { it[SOCKS_AUTH_ENABLED] ?: false }
+    val socksUsername: Flow<String> = dataStore.data.map { it[SOCKS_USERNAME] ?: "" }
+    val socksPassword: Flow<String> = dataStore.data.map {
+        readSecret(it, SOCKS_PASSWORD_ENCRYPTED, SOCKS_PASSWORD)
+    }
+    val subscriptionAutoRefreshHours: Flow<Int> = dataStore.data.map {
+        it[SUB_AUTO_REFRESH_HOURS] ?: DEFAULT_SUB_AUTO_REFRESH_HOURS
+    }
+
+    suspend fun saveAutoSwitchToLogs(enabled: Boolean) {
+        dataStore.edit { prefs -> prefs[AUTO_SWITCH_TO_LOGS] = enabled }
+    }
+
+    suspend fun saveStopOnWifi(enabled: Boolean) {
+        dataStore.edit { prefs -> prefs[STOP_ON_WIFI] = enabled }
+    }
+
+    suspend fun saveBypassAutoRefresh(enabled: Boolean) {
+        dataStore.edit { prefs -> prefs[BYPASS_AUTO_REFRESH] = enabled }
+    }
+
+    suspend fun saveConnectionMode(mode: String) {
+        dataStore.edit { prefs -> prefs[CONNECTION_MODE] = normalizeConnectionMode(mode) }
+    }
+
+    suspend fun saveSocksPort(port: Int) {
+        dataStore.edit { prefs -> prefs[SOCKS_PORT] = normalizeSocksPort(port) }
+    }
+
+    suspend fun saveSocksAuthEnabled(enabled: Boolean) {
+        dataStore.edit { prefs -> prefs[SOCKS_AUTH_ENABLED] = enabled }
+    }
+
+    suspend fun saveSocksUsername(username: String) {
+        dataStore.edit { prefs -> prefs[SOCKS_USERNAME] = username }
+    }
+
+    suspend fun saveSocksPassword(password: String) {
+        dataStore.edit { prefs ->
+            prefs.putSecret(SOCKS_PASSWORD_ENCRYPTED, SOCKS_PASSWORD, password)
+        }
+    }
+
+    suspend fun saveConnectionPipelineEnabled(enabled: Boolean) {
+        dataStore.edit { prefs -> prefs[CONNECTION_PIPELINE_ENABLED] = enabled }
+    }
+
+    suspend fun saveSubscriptionAutoRefreshHours(hours: Int) {
+        val normalized = when (hours) {
+            SUB_AUTO_REFRESH_NEVER, SUB_AUTO_REFRESH_EVERY_OPEN -> hours
+            6, 12, 24 -> hours
+            else -> DEFAULT_SUB_AUTO_REFRESH_HOURS
+        }
+        dataStore.edit { prefs -> prefs[SUB_AUTO_REFRESH_HOURS] = normalized }
+    }
+
+    suspend fun saveSortProfilesByPing(enabled: Boolean) {
+        dataStore.edit { prefs -> prefs[SORT_PROFILES_BY_PING] = enabled }
+    }
+
+    suspend fun saveThemeMode(mode: String) {
+        dataStore.edit { prefs ->
+            prefs[THEME_MODE] = mode
+        }
+    }
+
+    suspend fun saveDynamicColor(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[IS_DYNAMIC_COLOR] = enabled
+        }
+    }
+
+    suspend fun saveThemePalette(palette: String) {
+        dataStore.edit { prefs ->
+            prefs[THEME_PALETTE] = palette
+        }
+    }
+
+    internal data class SavedConnection(
+        val id: String,
+        val peer: String,
+        val hashes: String,
+        val secondaryHash: String,
+        val workers: Int,
+        val listenPort: Int,
+        val sni: String,
+        val password: String,
+        val protocol: String,
+        val diagKey: String,
+        val goDns: String
+    )
+
+    internal suspend fun savedConnection(): SavedConnection {
+        val prefs = dataStore.data.first()
+        return SavedConnection(
+            prefs[CURRENT_PROFILE_ID].orEmpty(), prefs[PEER].orEmpty(), prefs[VK_HASHES].orEmpty(),
+            prefs[SECONDARY_VK_HASH].orEmpty(), prefs[WORKERS_PER_HASH] ?: 9, prefs[LISTEN_PORT] ?: 9000,
+            prefs[SNI].orEmpty(), readSecret(prefs, CONNECTION_PASSWORD_ENCRYPTED, CONNECTION_PASSWORD),
+            prefs[PROTOCOL] ?: "udp", readSecret(prefs, DIAG_KEY_ENCRYPTED, DIAG_KEY_ENCRYPTED),
+            prefs[PROFILE_GO_DNS]?.takeIf(String::isNotBlank)?.let(::profileGoDnsArg) ?: globalGoDnsArg()
+        )
+    }
+
+    internal suspend fun selectProfile(profile: ConnectionProfile, peer: String, hashes: String, defaultTunnel: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[CURRENT_PROFILE_ID] = profile.id
+            prefs[CURRENT_PROFILE_NAME] = profile.name
+            prefs[PEER] = peer
+            prefs[VK_HASHES] = cleanVkHashes(hashes)
+            prefs[SECONDARY_VK_HASH] = ""
+            prefs[WORKERS_PER_HASH] = profile.workersPerHash
+            prefs[PROTOCOL] = "udp"
+            prefs[LISTEN_PORT] = profile.listenPort
+            prefs[SNI] = ""
+            prefs.putSecret(CONNECTION_PASSWORD_ENCRYPTED, CONNECTION_PASSWORD, profile.password)
+            prefs.putSecret(DIAG_KEY_ENCRYPTED, DIAG_KEY_ENCRYPTED, profile.diagKey.trim())
+            val goDns = profile.goDns.orEmpty().trim()
+            val mdttDns = profile.mdttDns.orEmpty().trim()
+            if (goDns.isBlank()) prefs.remove(PROFILE_GO_DNS) else prefs[PROFILE_GO_DNS] = goDns
+            if (mdttDns.isBlank()) prefs.remove(PROFILE_MDTT_DNS) else prefs[PROFILE_MDTT_DNS] = mdttDns
+            if (defaultTunnel) {
+                prefs[CONNECTION_MODE] = normalizeConnectionMode(CONNECTION_MODE_VPN)
+                prefs[NO_DTLS_ENABLED] = false
+            }
+        }
+    }
+
+    suspend fun clearCurrentProfile(id: String) {
+        dataStore.edit { prefs ->
+            if (prefs[CURRENT_PROFILE_ID] != id) return@edit
+            prefs.remove(CURRENT_PROFILE_ID)
+            prefs.remove(CURRENT_PROFILE_NAME)
+            prefs.remove(PEER)
+            prefs.remove(CONNECTION_PASSWORD)
+            prefs.remove(CONNECTION_PASSWORD_ENCRYPTED)
+            prefs.remove(DIAG_KEY_ENCRYPTED)
+            prefs.remove(PROFILE_GO_DNS)
+            prefs.remove(PROFILE_MDTT_DNS)
+        }
+    }
+
+    suspend fun saveUpdateState(lastCheckAt: Long, latestVersion: String, error: String) {
+        dataStore.edit { prefs ->
+            prefs[UPDATE_LAST_CHECK_AT] = lastCheckAt
+            prefs[UPDATE_LATEST_VERSION] = latestVersion
+            prefs[UPDATE_LAST_ERROR] = error
+        }
+    }
+
+    suspend fun saveUpdateCheckIntervalHours(hours: Int) {
+        dataStore.edit { prefs ->
+            prefs[UPDATE_CHECK_INTERVAL_HOURS] = hours
+        }
+    }
+
+    suspend fun saveIncludeBetaUpdates(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[INCLUDE_BETA_UPDATES] = enabled
+        }
+    }
+
+    suspend fun saveSupportNoticeShownVersionCode(versionCode: Int) {
+        dataStore.edit { prefs ->
+            prefs[SUPPORT_NOTICE_SHOWN_VERSION_CODE] = versionCode
+        }
+    }
+
+    suspend fun saveUpdatePostpone(version: String, until: Long) {
+        dataStore.edit { prefs ->
+            prefs[UPDATE_POSTPONE_VERSION] = version
+            prefs[UPDATE_POSTPONE_UNTIL] = until
+        }
+    }
+
+    suspend fun save(
+        peer: String,
+        vkHashes: String,
+        secondaryVkHash: String,
+        workersPerHash: Int,
+        protocol: String,
+        listenPort: Int,
+        sni: String = "",
+    ) {
+        dataStore.edit { prefs ->
+            prefs[PEER] = peer
+            prefs[VK_HASHES] = cleanVkHashes(vkHashes)
+            prefs[SECONDARY_VK_HASH] = secondaryVkHash
+            prefs[WORKERS_PER_HASH] = workersPerHash
+            prefs[PROTOCOL] = protocol
+            prefs[LISTEN_PORT] = listenPort
+            prefs[SNI] = sni
+        }
+    }
+
+    private fun cleanVkHashes(vkHashes: String): String = vkHashes.split(Regex("[,\\s\\n]+"))
+                .map { stripVkUrlStatic(it) }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .joinToString(",")
+
+    suspend fun saveManualPortsEnabled(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[MANUAL_PORTS_ENABLED] = enabled
+        }
+    }
+
+    suspend fun savePorts(serverDtlsPort: Int, serverWgPort: Int, listenPort: Int) {
+        dataStore.edit { prefs ->
+            prefs[SERVER_DTLS_PORT] = serverDtlsPort
+            prefs[SERVER_WG_PORT] = serverWgPort
+            prefs[LISTEN_PORT] = listenPort
+        }
+    }
+
+    suspend fun saveServerRawPort(port: Int) {
+        dataStore.edit { prefs -> prefs[SERVER_RAW_PORT] = port.coerceIn(1, 65535) }
+    }
+
+    private fun transportWorkersKey(profileId: String, provider: String) = intPreferencesKey("transport_workers_${provider}_$profileId")
+
+    internal fun transportWorkers(profileId: String, provider: String): Flow<Int?> = dataStore.data.map {
+        it[transportWorkersKey(profileId, provider)]
+    }
+
+    internal suspend fun saveTransportWorkers(profileId: String, provider: String, workers: Int) {
+        dataStore.edit { it[transportWorkersKey(profileId, provider)] = workers.coerceIn(1, 100) }
+    }
+
+    suspend fun saveDirectMode(enabled: Boolean) {
+        dataStore.edit { it[NO_DTLS_ENABLED] = enabled }
+    }
+
+    suspend fun saveTransportPorts(dtls: Int, wg: Int, direct: Int, raw: Int, local: Int) {
+        dataStore.edit { prefs ->
+            prefs[SERVER_DTLS_PORT] = dtls
+            prefs[SERVER_WG_PORT] = wg
+            prefs[SERVER_DIRECT_PORT] = direct
+            prefs[SERVER_RAW_PORT] = raw
+            prefs[LISTEN_PORT] = local
+        }
+    }
+
+    suspend fun saveTurnTransport(transport: String) {
+        val normalized = normalizeTurnTransport(transport)
+        dataStore.edit { prefs ->
+            prefs[TURN_TRANSPORT] = normalized
+            prefs[TURN_TCP_ENABLED] = normalized != TURN_TRANSPORT_UDP
+        }
+    }
+
+    suspend fun saveTurnHosts(hosts: String) {
+        dataStore.edit { prefs -> prefs[TURN_HOSTS] = sanitizeTurnHosts(hosts).trim() }
+    }
+
+    suspend fun saveGlobalVkHashes(hashes: String) {
+        appContext.dataStore.edit { it[GLOBAL_VK_HASHES] = hashes }
+    }
+
+    suspend fun saveDeploy(
+        ip: String,
+        login: String,
+        pass: String,
+        sshPort: String,
+        dns1: String,
+        dns2: String,
+        useSshKey: Boolean? = null,
+        keyPassphrase: String? = null,
+    ) {
+        dataStore.edit { prefs ->
+            prefs[DEPLOY_IP] = ip
+            prefs[DEPLOY_LOGIN] = login
+            prefs.putSecret(DEPLOY_PASSWORD_ENCRYPTED, DEPLOY_PASSWORD, pass)
+            prefs[DEPLOY_SSH_PORT] = sshPort
+            prefs[DEPLOY_DNS1] = dns1
+            prefs[DEPLOY_DNS2] = dns2
+            useSshKey?.let { prefs[DEPLOY_SSH_USE_KEY] = it }
+            keyPassphrase?.let {
+                prefs.putSecret(DEPLOY_SSH_KEY_PASSPHRASE_ENCRYPTED, DEPLOY_SSH_KEY_PASSPHRASE, it)
+            }
+        }
+    }
+
+    suspend fun saveDeploySshPrivateKey(keyContent: String, keyName: String) {
+        dataStore.edit { prefs ->
+            prefs.putSecret(DEPLOY_SSH_PRIVATE_KEY_ENCRYPTED, DEPLOY_SSH_PRIVATE_KEY, keyContent)
+            prefs[DEPLOY_SSH_KEY_NAME] = keyName
+            prefs[DEPLOY_SSH_USE_KEY] = true
+        }
+    }
+
+    suspend fun clearDeploySshPrivateKey() {
+        dataStore.edit { prefs ->
+            prefs.remove(DEPLOY_SSH_PRIVATE_KEY_ENCRYPTED)
+            prefs.remove(DEPLOY_SSH_PRIVATE_KEY)
+            prefs.remove(DEPLOY_SSH_KEY_NAME)
+        }
+    }
+
+    suspend fun saveExcludedApps(packages: String) {
+        dataStore.edit { prefs ->
+            prefs[EXCLUDED_APPS] = packages
+            prefs[SPLIT_TUNNEL_WHITELIST_MIGRATED] = true
+        }
+    }
+
+    /** Сохранить режим приложения (долгое нажатие в списке приложений). */
+    suspend fun saveAppMode(packageName: String, mode: String) {
+        check(AppModes.options.any { it.id == mode }) { "Неизвестный режим приложения" }
+        dataStore.edit { prefs ->
+            val modes = AppModes.parse(prefs[APP_MODES] ?: "").toMutableMap()
+            modes[packageName] = mode
+            prefs[APP_MODES] = AppModes.pack(modes)
+        }
+    }
+    
+    /** Сбросить явно выбранный режим приложения (вернуться к поведению по флажку). */
+    suspend fun clearAppMode(packageName: String) {
+        dataStore.edit { prefs ->
+            val modes = AppModes.parse(prefs[APP_MODES] ?: "").toMutableMap()
+            if (modes.remove(packageName) != null) prefs[APP_MODES] = AppModes.pack(modes)
+        }
+    }
+    
+    suspend fun saveDetailedLogs(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[DETAILED_LOGS] = enabled
+        }
+    }
+    
+    // ═══ Сохранение пароля подключения ═══
+    suspend fun saveConnectionPassword(password: String) {
+        dataStore.edit { prefs ->
+            prefs.putSecret(CONNECTION_PASSWORD_ENCRYPTED, CONNECTION_PASSWORD, password)
+        }
+    }
+
+    suspend fun saveDiagKey(key: String) {
+        dataStore.edit { prefs ->
+            prefs.putSecret(DIAG_KEY_ENCRYPTED, DIAG_KEY_ENCRYPTED, key.trim())
+        }
+    }
+    
+    // ═══ Сохранение режима обхода капчи ═══
+    suspend fun saveCaptchaMode(mode: String) {
+        dataStore.edit { prefs ->
+            prefs[CAPTCHA_MODE] = mode
+        }
+    }
+
+    suspend fun saveCaptchaSolveMethod(method: String) {
+        dataStore.edit { prefs ->
+            prefs[CAPTCHA_SOLVE_METHOD] = method
+        }
+    }
+
+    suspend fun saveVkTeamsCreds(enabled: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[VK_TEAMS_CREDS] = enabled
+        }
+    }
+
+    suspend fun saveVkAuthMode(mode: String) {
+        val normalized = if (mode.equals("anonymous", ignoreCase = true)) "anonymous" else "account"
+        dataStore.edit { prefs ->
+            prefs[VK_AUTH_MODE] = normalized
+        }
+    }
+
+    suspend fun saveVkAnonPath(path: String) {
+        val normalized = if (path.equals("legacy", ignoreCase = true)) "legacy" else "vkcalls"
+        dataStore.edit { prefs ->
+            prefs[VK_ANON_PATH] = normalized
+        }
+    }
+
+    suspend fun saveGoDns(preset: String, custom: String? = null, dohCustom: String? = null) {
+        dataStore.edit { prefs ->
+            val normalizedPreset = normalizeGoDnsPreset(preset)
+            prefs[GO_DNS_PRESET] = normalizedPreset
+            if (custom != null) {
+                prefs[GO_DNS_CUSTOM] = normalizeCustomDns(custom)
+            }
+            if (dohCustom != null) {
+                prefs[GO_DNS_DOH_CUSTOM] = normalizeGoDnsDohUrls(dohCustom)
+            }
+        }
+    }
+
+    suspend fun saveObfsMode(mode: String) {
+        dataStore.edit { prefs ->
+            prefs[OBFS_MODE] = normalizeObfsMode(mode)
+        }
+    }
+
+    suspend fun saveInterfaceRole(role: String) {
+        val normalized = if (role.equals("user", ignoreCase = true)) "user" else "admin"
+        dataStore.edit { prefs ->
+            prefs[INTERFACE_ROLE] = normalized
+        }
+    }
+
+    suspend fun resolveGoDnsArg(): String {
+        dataStore.data.first()[PROFILE_GO_DNS]?.let(::profileGoDnsArg)?.let { return it }
+        return globalGoDnsArg()
+    }
+
+    /** DNS для VK из общих настроек, без выбора профиля. */
+    suspend fun globalGoDnsArg(): String {
+        return when (val preset = normalizeGoDnsPreset(goDnsPreset.first())) {
+            "custom" -> {
+                val servers = normalizeCustomDns(goDnsCustom.first())
+                if (servers.isNotEmpty()) "custom:$servers" else "operator"
+            }
+            "doh-custom" -> {
+                val urls = normalizeGoDnsDohUrls(goDnsDohCustom.first())
+                if (urls.isNotEmpty()) "doh:$urls" else "doh-yandex"
+            }
+            else -> preset
+        }
+    }
+
+    suspend fun saveWbvCaptchaSolveMethod(method: String) {
+        dataStore.edit { prefs ->
+            prefs[CAPTCHA_WBV_SOLVE_METHOD] = method
+            if (prefs[CAPTCHA_MODE] == "wv") {
+                prefs[CAPTCHA_SOLVE_METHOD] = method
+            }
+        }
+    }
+
+    suspend fun saveBypassRoutes(raw: String) {
+        dataStore.edit { prefs -> prefs[BYPASS_ROUTES] = raw.trim() }
+    }
+
+    suspend fun saveExceptionsMode(packages: String, isWhitelist: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[EXCLUDED_APPS] = packages
+            prefs[IS_WHITELIST] = isWhitelist
+            prefs[SPLIT_TUNNEL_WHITELIST_MIGRATED] = true
+        }
+    }
+
+    suspend fun saveExceptionsMode(isWhitelist: Boolean) {
+        dataStore.edit { prefs ->
+            prefs[IS_WHITELIST] = isWhitelist
+            prefs[SPLIT_TUNNEL_WHITELIST_MIGRATED] = true
+        }
+    }
+
+    suspend fun saveRouteWhitelist(whitelist: Boolean) {
+        dataStore.edit { prefs -> prefs[ROUTE_WHITELIST] = whitelist }
+    }
+
+    suspend fun saveAddressWhitelist(whitelist: Boolean) {
+        dataStore.edit { prefs -> prefs[ADDRESS_WHITELIST] = whitelist }
+    }
+
+    suspend fun migrateLegacyWhitelistMode() {
+        val currentPrefs = dataStore.data.first()
+        if (currentPrefs[SPLIT_TUNNEL_WHITELIST_MIGRATED] == true) return
+
+        val hasLegacyWhitelist = currentPrefs[IS_WHITELIST] == true
+        val installedApps = if (hasLegacyWhitelist) installedSplitTunnelPackages() else emptySet()
+        dataStore.edit { prefs ->
+            if (prefs[SPLIT_TUNNEL_WHITELIST_MIGRATED] == true) return@edit
+
+            if (prefs[IS_WHITELIST] == true) {
+                val legacyExcluded = prefs[EXCLUDED_APPS]
+                    ?.split(",")
+                    ?.filter { it.isNotEmpty() }
+                    ?.toSet()
+                    ?: emptySet()
+                prefs[EXCLUDED_APPS] = (installedApps - legacyExcluded).sorted().joinToString(",")
+            }
+
+            prefs[SPLIT_TUNNEL_WHITELIST_MIGRATED] = true
+        }
+    }
+
+    private fun installedSplitTunnelPackages(): Set<String> {
+        return runCatching {
+            appContext.packageManager
+                .getInstalledApplications(PackageManager.GET_META_DATA)
+                .map { it.packageName }
+                .filter {
+                    it != appContext.packageName &&
+                        !it.contains("vkontakte") &&
+                        !it.contains("vk.calls")
+                }
+                .toSet()
+        }.getOrDefault(emptySet())
+    }
+
+    private suspend fun migrateSecretsToKeystore() {
+        dataStore.edit { prefs ->
+            prefs.migrateSecret(DEPLOY_PASSWORD_ENCRYPTED, DEPLOY_PASSWORD)
+            prefs.migrateSecret(CONNECTION_PASSWORD_ENCRYPTED, CONNECTION_PASSWORD)
+            prefs.remove(DEPLOY_MAIN_PASSWORD_ENCRYPTED)
+            prefs.remove(DEPLOY_MAIN_PASSWORD)
+            prefs.migrateSecret(DEPLOY_ADMIN_ID_ENCRYPTED, DEPLOY_ADMIN_ID)
+            prefs.migrateSecret(DEPLOY_BOT_TOKEN_ENCRYPTED, DEPLOY_BOT_TOKEN)
+            prefs.migrateSecret(SOCKS_PASSWORD_ENCRYPTED, SOCKS_PASSWORD)
+        }
+    }
+
+    private suspend fun runVersionMigrations() {
+        val currentCode = BuildConfig.VERSION_CODE
+        dataStore.edit { prefs ->
+            val lastSeen = prefs[LAST_SEEN_VERSION_CODE] ?: 0
+            if (currentCode <= lastSeen) {
+                return@edit
+            }
+            if (lastSeen < VKCALLS_FORCE_MIGRATION_VERSION && currentCode >= VKCALLS_FORCE_MIGRATION_VERSION) {
+                prefs[VK_ANON_PATH] = "vkcalls"
+            }
+            prefs[LAST_SEEN_VERSION_CODE] = currentCode
+        }
+    }
+
+    private fun readSecret(
+        prefs: Preferences,
+        encryptedKey: Preferences.Key<String>,
+        legacyKey: Preferences.Key<String>
+    ): String {
+        val encrypted = prefs[encryptedKey]
+        val fromSecure = secureStore.decrypt(encrypted)
+        if (!fromSecure.isNullOrEmpty()) return fromSecure
+        // Если encrypted-ключ ещё хранит legacy plaintext (без v1:)
+        if (!encrypted.isNullOrBlank() && !encrypted.startsWith("v1:")) {
+            return encrypted
+        }
+        if (legacyKey != encryptedKey) {
+            return prefs[legacyKey] ?: ""
+        }
+        return ""
+    }
+
+    private fun MutablePreferences.putSecret(
+        encryptedKey: Preferences.Key<String>,
+        legacyKey: Preferences.Key<String>,
+        value: String
+    ) {
+        if (value.isBlank()) {
+            remove(encryptedKey)
+            if (legacyKey != encryptedKey) remove(legacyKey)
+        } else {
+            this[encryptedKey] = secureStore.encrypt(value)
+            // Важно: для SSH-ключа encryptedKey == legacyKey — нельзя remove после записи.
+            if (legacyKey != encryptedKey) {
+                remove(legacyKey)
+            }
+        }
+    }
+
+    private fun MutablePreferences.migrateSecret(
+        encryptedKey: Preferences.Key<String>,
+        legacyKey: Preferences.Key<String>
+    ) {
+        val legacyValue = this[legacyKey]
+        val encryptedValue = this[encryptedKey]
+        if (!encryptedValue.isNullOrBlank()) {
+            remove(legacyKey)
+            return
+        }
+        if (!legacyValue.isNullOrBlank()) {
+            runCatching {
+                this[encryptedKey] = secureStore.encrypt(legacyValue)
+                remove(legacyKey)
+            }
+        }
+    }
+}
+
+/** Извлекает хеш из VK ссылки */
+fun stripVkUrlStatic(input: String): String {
+    var s = input.trim()
+    val lower = s.lowercase()
+    val prefixes = listOf(
+        "https://vk.com/call/join/",
+        "http://vk.com/call/join/",
+        "https://m.vk.com/call/join/",
+        "http://m.vk.com/call/join/",
+        "https://vk.ru/call/join/",
+        "http://vk.ru/call/join/",
+        "https://m.vk.ru/call/join/",
+        "http://m.vk.ru/call/join/",
+        "m.vk.com/call/join/",
+        "vk.com/call/join/",
+        "m.vk.ru/call/join/",
+        "vk.ru/call/join/"
+    )
+    for (prefix in prefixes) {
+        if (lower.startsWith(prefix)) {
+            s = s.substring(prefix.length)
+            break
+        }
+    }
+    val qIdx = s.indexOf('?')
+    if (qIdx != -1) s = s.substring(0, qIdx)
+    val hIdx = s.indexOf('#')
+    if (hIdx != -1) s = s.substring(0, hIdx)
+    return s.trimEnd('/')
+}
