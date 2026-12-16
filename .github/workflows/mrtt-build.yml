@@ -160,7 +160,7 @@ jobs:
               --key-pass pass:mrtt-public-preview-key \
               --min-sdk-version 21 \
               --v1-signing-enabled true \
-              --v2-signing-enabled true \\
+              --v2-signing-enabled true \
               --v3-signing-enabled true \
               --out "$signed" "$apk"
             mv "$signed" "$apk"
