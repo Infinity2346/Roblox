@@ -122,13 +122,34 @@ jobs:
           (cd go_client && go test -ldflags=-checklinkname=0 ./...)
           (cd mdtt && go test ./...)
 
+      - name: Configure persistent Android release signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.MRTT_RELEASE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.MRTT_RELEASE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.MRTT_RELEASE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.MRTT_RELEASE_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$KEYSTORE_BASE64" || -z "$KEYSTORE_PASSWORD" || -z "$KEY_ALIAS" || -z "$KEY_PASSWORD" ]]; then
+            echo "::error::Release signing is not configured. Add repository Actions secrets: MRTT_RELEASE_KEYSTORE_BASE64, MRTT_RELEASE_STORE_PASSWORD, MRTT_RELEASE_KEY_ALIAS, MRTT_RELEASE_KEY_PASSWORD."
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > release.keystore
+          test -s release.keystore
+          cat > local.properties <<EOF
+          KEYSTORE_FILE=../release.keystore
+          KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD
+          KEY_ALIAS=$KEY_ALIAS
+          KEY_PASSWORD=$KEY_PASSWORD
+          EOF
+
       - name: Build APKs for ARM 64-bit, ARM 32-bit, x86_64, and universal
         shell: bash
         run: |
           set -euo pipefail
           bash gradlew :app:testDebugUnitTest :app:assembleRelease \
-            -PtargetAbis=arm64-v8a,armeabi-v7a,x86_64 \
-            -PmrttPreviewSigning=true --no-daemon
+            -PtargetAbis=arm64-v8a,armeabi-v7a,x86_64 --no-daemon
           outputs=app/build/outputs/apk/release
           mkdir -p dist
           cp "$outputs/app-arm64-v8a-release.apk" dist/MRTT-arm64-v8a.apk

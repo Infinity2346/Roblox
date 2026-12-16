@@ -1253,8 +1253,19 @@ main() {
     detect_firewall
 
     chmod u+x -- "$UPLOAD_DIR/mrtt-server" || die "Не удалось подготовить новый бинарник"
-    if ! timeout 10 "$UPLOAD_DIR/mrtt-server" -h >>"$LOG_FILE" 2>&1; then
-        die "Новый бинарник не запускается на этом VPS"
+    local binary_probe_status=0
+    if timeout 10 "$UPLOAD_DIR/mrtt-server" -h >>"$LOG_FILE" 2>&1; then
+        :
+    else
+        binary_probe_status=$?
+        log_error "Проверка нового mrtt-server завершилась с кодом $binary_probe_status"
+        log_error "Архитектура VPS: $(uname -m 2>/dev/null || echo unknown); ядро: $(uname -r 2>/dev/null || echo unknown); разрядность: $(getconf LONG_BIT 2>/dev/null || echo unknown)"
+        if command -v file >/dev/null 2>&1; then
+            log_error "Формат бинарника: $(file -b "$UPLOAD_DIR/mrtt-server" 2>&1 || true)"
+        fi
+        log_error "Последние строки диагностики бинарника:"
+        tail -n 20 "$LOG_FILE" >&2 || true
+        die "Новый бинарник не запускается на этом VPS (код $binary_probe_status; см. /var/log/mrtt-install.log)"
     fi
     stage_current_upgrade
     # Первая установка отмечается до Docker: его сбой тоже убирается.

@@ -24,8 +24,8 @@ android {
         applicationId = "app.mrtt"
         minSdk = 28
         targetSdk = 35
-        versionCode = 286
-        versionName = "2.6"
+        versionCode = 287
+        versionName = "2.6.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -96,10 +96,6 @@ android {
             if (resolvedFile != null && resolvedFile.exists()) {
                 signingConfig = signingConfigs.getByName("release")
                 println("✅ Signing config applied: ${resolvedFile.absolutePath}")
-            } else {
-                if (providers.gradleProperty("mrttPreviewSigning").orNull == "true") {
-                    signingConfig = signingConfigs.getByName("debug")
-                }
             }
         }
     }
@@ -158,6 +154,7 @@ val linuxServerTasks = listOf("amd64", "arm64", "arm").map { arch ->
         environment("GOARCH", arch)
         environment("CGO_ENABLED", "0")
         if (arch == "arm") environment("GOARM", "7")
+        if (arch == "amd64") environment("GOAMD64", "v1") // baseline x86-64: works on older VPS CPUs too
         commandLine("go", "build", "-mod=readonly", "-trimpath", "-o",
             rootDir.resolve("app/src/main/assets/$asset").absolutePath, "./server")
     }
