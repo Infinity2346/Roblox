@@ -148,23 +148,6 @@ jobs:
           cp "$outputs/app-x86_64-release.apk" dist/MRTT-x86_64.apk
           cp "$outputs/app-universal-release.apk" dist/MRTT-universal.apk
           apksigner="$ANDROID_HOME/build-tools/36.0.0/apksigner"
-          # AGP did not emit the legacy v1/JAR signature despite enableV1Signing.
-          # Re-sign the aligned APKs explicitly so Android can verify v1, v2 and v3.
-          for apk in dist/*.apk; do
-            signed="${apk%.apk}.signed.apk"
-            "$apksigner" sign \
-              --ks mrtt-public-release.p12 \
-              --ks-type PKCS12 \
-              --ks-key-alias mrtt-release \
-              --ks-pass pass:mrtt-public-preview-key \
-              --key-pass pass:mrtt-public-preview-key \
-              --min-sdk-version 21 \
-              --v1-signing-enabled true \
-              --v2-signing-enabled true \
-              --v3-signing-enabled true \
-              --out "$signed" "$apk"
-            mv "$signed" "$apk"
-          done
           required_assets=(
             assets/deploy.sh
             assets/server-linux-amd64
