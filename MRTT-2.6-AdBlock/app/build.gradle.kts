@@ -62,6 +62,7 @@ android {
                 }
                 if (resolvedFile.exists()) {
                     storeFile = resolvedFile
+                    storeType = "PKCS12"
                     storePassword = localProperties.getProperty("KEYSTORE_PASSWORD")
                     keyAlias = localProperties.getProperty("KEY_ALIAS")
                     keyPassword = localProperties.getProperty("KEY_PASSWORD")

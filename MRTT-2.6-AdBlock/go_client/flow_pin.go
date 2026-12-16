@@ -100,8 +100,13 @@ func (p *flowPinner) send(workers []*WorkerSlot, pkt []byte, now int64) udpDispa
 	if !ok {
 		return udpUndecided
 	}
+	// HTTP/3 (Chrome downloads) uses QUIC over UDP/443. Spreading one QUIC
+	// flow across independent TURN workers reorders datagrams and triggers
+	// congestion-control backoff; keep each QUIC flow on one relay regardless
+	// of packet size. Other bulk UDP keeps the existing striped fast path.
+	quic := key.dport == 443
 	large := len(pkt) > pinnedUDPMax
-	if large && p.flows[key] == nil {
+	if large && p.flows[key] == nil && !quic {
 		return udpBulk
 	}
 	if p.flows == nil {
@@ -125,17 +130,22 @@ func (p *flowPinner) send(workers []*WorkerSlot, pkt []byte, now int64) udpDispa
 		f = &pinnedFlow{lastSeen: now}
 		p.flows[key] = f
 	}
-	elapsed := now - f.lastSeen
-	f.backlog = max(int64(0), f.backlog-elapsed*pinnedRefillPerMS) + int64(len(pkt))
-	f.lastSeen = now
-	// Leave bulk mode only after the budget has recovered enough for another burst.
-	if f.backlog >= pinnedBurstBytes {
-		f.backlog = pinnedBurstBytes
-		f.bulk = true
-	} else if f.backlog <= pinnedBurstBytes/2 {
+	if quic {
+		f.lastSeen = now
 		f.bulk = false
+	} else {
+		elapsed := now - f.lastSeen
+		f.backlog = max(int64(0), f.backlog-elapsed*pinnedRefillPerMS) + int64(len(pkt))
+		f.lastSeen = now
+		// Leave bulk mode only after the budget has recovered enough for another burst.
+		if f.backlog >= pinnedBurstBytes {
+			f.backlog = pinnedBurstBytes
+			f.bulk = true
+		} else if f.backlog <= pinnedBurstBytes/2 {
+			f.bulk = false
+		}
 	}
-	if f.bulk || large {
+	if (!quic && f.bulk) || (large && !quic) {
 		return udpBulk
 	}
 

@@ -129,14 +129,33 @@ func TestFlowPinnerSpreadsNewFlows(t *testing.T) {
 func TestFlowPinnerSkipsLargeAndTCP(t *testing.T) {
 	ws := newTestWorkers(2)
 	var p flowPinner
-	if p.send(ws, ipv4Packet(17, ipA, ipB, 1, 443, pinnedUDPMax+1), 1) != udpBulk {
-		t.Fatal("large UDP (bulk/QUIC) must use chunk dispatch")
+	if p.send(ws, ipv4Packet(17, ipA, ipB, 1, 8443, pinnedUDPMax+1), 1) != udpBulk {
+		t.Fatal("large non-QUIC UDP must use chunk dispatch")
 	}
 	if p.send(ws, ipv4Packet(6, ipA, ipB, 1, 443, 100), 1) != udpUndecided {
 		t.Fatal("TCP must use chunk dispatch")
 	}
 	if p.send(nil, ipv4Packet(17, ipA, ipB, 1, 53, 60), 1) != udpUndecided {
 		t.Fatal("no workers")
+	}
+}
+
+func TestFlowPinnerKeepsLargeQUICFlowOnOneWorker(t *testing.T) {
+	ws := newTestWorkers(3)
+	var p flowPinner
+	pkt := ipv4Packet(17, ipA, ipB, 50000, 443, pinnedUDPMax+500)
+	var chosen *WorkerSlot
+	for i := 0; i < 100; i++ {
+		if got := p.send(ws, pkt, int64(i+1)); got != udpPinned {
+			t.Fatalf("QUIC packet %d was striped instead of pinned: %v", i, got)
+		}
+		worker := workerHolding(ws)
+		if chosen == nil {
+			chosen = worker
+		} else if worker != chosen {
+			t.Fatal("one QUIC flow was sent through different workers")
+		}
+		drain(ws)
 	}
 }
 
