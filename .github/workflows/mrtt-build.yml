@@ -151,9 +151,17 @@ jobs:
 
           This prerelease is signed with the GitHub debug key because the production signing key is not available to this workflow. It is for testing and cannot update an installation signed with the production key.
           NOTES
-          gh release create "$tag" dist/*.apk dist/SHA256SUMS.txt \
+          log_file="$RUNNER_TEMP/gh-release.log"
+          if ! gh release create "$tag" dist/*.apk dist/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" \
             --title "MRTT 2.6 preview build ${GITHUB_RUN_NUMBER}" \
             --notes-file "$RUNNER_TEMP/release-notes.md" \
             --prerelease \
-            --target "$GITHUB_SHA"
+            --target "$GITHUB_SHA" >"$log_file" 2>&1; then
+            cat "$log_file" >&2
+            tail -n 40 "$log_file" | sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' | while IFS= read -r detail; do
+              echo "::error title=GitHub release publish failed::$detail"
+            done
+            exit 1
+          fi
+          cat "$log_file"
