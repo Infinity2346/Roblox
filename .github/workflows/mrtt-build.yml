@@ -1,0 +1,71 @@
+name: MRTT Android debug build
+
+on:
+  push:
+    branches:
+      - 'arena/**'
+    paths:
+      - 'MRTT-2.6-AdBlock/**'
+      - '.github/workflows/mrtt-build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mrtt-debug-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-debug-apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: MRTT-2.6-AdBlock
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+          cache-dependency-path: MRTT-2.6-AdBlock/**/*.gradle*
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: |
+            MRTT-2.6-AdBlock/go.sum
+            MRTT-2.6-AdBlock/go_client/go.sum
+            MRTT-2.6-AdBlock/mdtt/go.sum
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
+          (yes || true) | "$sdkmanager" --licenses > /dev/null
+          "$sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Test Go components
+        run: |
+          go test ./server
+          (cd go_client && go test -ldflags=-checklinkname=0 ./...)
+          (cd mdtt && go test ./...)
+
+      - name: Build debug APK and run Android unit tests
+        run: bash gradlew :app:testDebugUnitTest :app:assembleDebug -PtargetAbis=arm64-v8a --no-daemon
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MRTT-arm64-v8a-debug
+          path: MRTT-2.6-AdBlock/app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
+          if-no-files-found: error
+          retention-days: 14
