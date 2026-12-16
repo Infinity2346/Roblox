@@ -116,10 +116,14 @@ fun ExceptionsTab() {
     val routeWhitelist by settingsStore.routeWhitelist.collectAsStateWithLifecycle(initialValue = false)
     val addressWhitelist by settingsStore.addressWhitelist.collectAsStateWithLifecycle(initialValue = false)
     val savedBypass by settingsStore.bypassRoutes.collectAsStateWithLifecycle(initialValue = "")
+    val savedDomainBlacklist by settingsStore.domainBypassBlacklist.collectAsStateWithLifecycle(initialValue = "")
+    val savedDomainWhitelist by settingsStore.domainBypassWhitelist.collectAsStateWithLifecycle(initialValue = "")
     val isRawTunMode = true
     val tunnelRunning by TunnelManager.running.collectAsStateWithLifecycle(initialValue = false)
-    val bypassRules = remember(savedBypass) {
-        BypassRoutes.limitRules(BypassRoutes.parseRules(savedBypass))
+    val bypassRules = remember(savedBypass, savedDomainBlacklist, savedDomainWhitelist, routeWhitelist) {
+        val addresses = BypassRoutes.parseRules(savedBypass).filter(BypassRoutes::isAddressRule)
+        val domains = BypassRoutes.parseRules(if (routeWhitelist) savedDomainWhitelist else savedDomainBlacklist)
+        BypassRoutes.limitRules(addresses + domains)
     }
     var newRule by remember { mutableStateOf("") }
     var bypassHint by remember { mutableStateOf<String?>(null) }
@@ -144,7 +148,11 @@ fun ExceptionsTab() {
             try {
                 val capped = BypassRoutes.limitRules(rules)
                 val raw = capped.joinToString("\n")
-                settingsStore.saveBypassRoutes(raw)
+                val addresses = capped.filter(BypassRoutes::isAddressRule)
+                val domains = capped.filterNot(BypassRoutes::isAddressRule)
+                settingsStore.saveBypassRoutes(addresses.joinToString("\n"))
+                if (routeWhitelist) settingsStore.saveDomainBypassWhitelist(domains.joinToString("\n"))
+                else settingsStore.saveDomainBypassBlacklist(domains.joinToString("\n"))
                 // Не резолвим весь список на экране сохранения: DNS-разрешение тысяч доменов
                 // делается при создании TUN, а установленный RAW TUN всё равно нельзя
                 // перенастроить на лету. Сохраняем недавние DNS-результаты для неизменённых
@@ -752,15 +760,18 @@ fun ExceptionsTab() {
             available = BypassRoutes.MAX_RULES - bypassRules.size,
             onClose = { showRuDialog = false },
             onAdd = { incoming ->
-                val existing = bypassRules.toSet()
-                val merged = (bypassRules + incoming.filterNot { it in existing }).distinct()
-                val added = merged.size - bypassRules.size
-                persistBypass(
-                    merged,
-                    limitNote = if (merged.size >= BypassRoutes.MAX_RULES)
-                        "Добавлено $added. Лимит ${BypassRoutes.MAX_RULES} правил достигнут"
-                    else "Добавлено $added доменов",
-                )
+                val existing = BypassRoutes.parseRules(savedDomainBlacklist)
+                val merged = BypassRoutes.limitRules(existing + incoming.filterNot { it in existing })
+                val added = merged.size - existing.size
+                scope.launch {
+                    bypassBusy = true
+                    try {
+                        settingsStore.saveDomainBypassBlacklist(merged.joinToString("\n"))
+                        bypassHint = "Добавлено в ЧС $added доменов; они пойдут напрямую, мимо VPN"
+                    } catch (e: Exception) {
+                        bypassHint = "Ошибка: ${e.message}"
+                    } finally { bypassBusy = false }
+                }
             },
         )
     }

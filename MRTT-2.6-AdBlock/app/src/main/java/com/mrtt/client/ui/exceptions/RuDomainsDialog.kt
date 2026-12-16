@@ -60,11 +60,12 @@ internal fun RuDomainsDialog(
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var adBlockBusy by remember { mutableStateOf(false) }
+    var refreshToken by remember { mutableStateOf(0) }
 
     val preset = RuDomainLists.presets.first { it.id == presetId }
     val isAdBlock = category == RuDomainLists.Category.ADBLOCK
 
-    LaunchedEffect(presetId) {
+    LaunchedEffect(presetId, refreshToken) {
         domains = emptyList()
         query = ""
         error = null
@@ -134,6 +135,11 @@ internal fun RuDomainsDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 if (!isAdBlock) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { if (!busy) refreshToken++ }, enabled = !busy) {
+                            Text(if (category == RuDomainLists.Category.RUSSIAN) "Обновить список российских доменов" else "Обновить список")
+                        }
+                    }
                     OutlinedTextField(
                         value = query,
                         onValueChange = { query = it },

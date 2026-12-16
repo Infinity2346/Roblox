@@ -163,14 +163,21 @@ class RawTunVpnService : VpnService() {
             return "0.0.0.0/0"
         }
         val store = SettingsStore(applicationContext)
-        val raw = runBlocking(Dispatchers.IO) { store.bypassRoutes.first() }
+        val (raw, whitelistDomains) = runBlocking(Dispatchers.IO) {
+            val legacy = BypassRoutes.parseRules(store.bypassRoutes.first())
+                .filter(BypassRoutes::isAddressRule)
+            val blacklist = store.domainBypassBlacklist.first()
+            val whitelist = store.domainBypassWhitelist.first()
+            ( (legacy + BypassRoutes.parseRules(blacklist) + BypassRoutes.parseRules(whitelist)).distinct().joinToString("\n") to whitelist )
+        }
         diag("Bypass routes raw setting: ${if (raw.isBlank()) "(empty)" else raw}")
         if (raw.isBlank()) return "0.0.0.0/0"
         val result = runBlocking(Dispatchers.IO) {
             BypassRoutes.buildAllowedIps(
                 raw, applicationContext,
-                store.routeWhitelist.first(),
+                false,
                 store.addressWhitelist.first(),
+                whitelistDomains,
             )
         }
         diag("BypassRoutes.buildAllowedIps: excludeCount=${result.excludeCount} truncated=${result.truncated} unresolved=${result.unresolved} geoErrors=${result.geoErrors}")

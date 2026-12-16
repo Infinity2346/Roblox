@@ -136,6 +136,8 @@ class SettingsStore(context: Context) {
         private val SPLIT_TUNNEL_WHITELIST_MIGRATED = booleanPreferencesKey("split_tunnel_whitelist_migrated")
         /** Обход VPN: IP/CIDR/wildcard/домены, по одному на строку. */
         private val BYPASS_ROUTES = stringPreferencesKey("bypass_routes")
+        private val DOMAIN_BYPASS_BLACKLIST = stringPreferencesKey("domain_bypass_blacklist")
+        private val DOMAIN_BYPASS_WHITELIST = stringPreferencesKey("domain_bypass_whitelist")
 
         // ═══ Theme Mode ═══
         private val THEME_MODE = stringPreferencesKey("theme_mode") // "system", "light", "dark"
@@ -607,6 +609,18 @@ class SettingsStore(context: Context) {
     /** ЧС/БС отдельно для IP-адресов, чтобы не зависеть от режима доменов и приложений. */
     val addressWhitelist: Flow<Boolean> = dataStore.data.map { it[ADDRESS_WHITELIST] ?: false }
     val bypassRoutes: Flow<String> = dataStore.data.map { it[BYPASS_ROUTES] ?: "" }
+    // Domain lists are independent: blacklist bypasses the VPN, whitelist is routed through it.
+    // Migrate old shared domain rules into the previously selected mode on first read.
+    val domainBypassBlacklist: Flow<String> = dataStore.data.map { prefs ->
+        prefs[DOMAIN_BYPASS_BLACKLIST] ?: if (prefs[ROUTE_WHITELIST] != true) {
+            (prefs[BYPASS_ROUTES] ?: "").lineSequence().filter { it.isNotBlank() && !it.trim().matches(Regex("""(?i)^(geoip:|(?:[0-9]{1,3}\.){3}[0-9]{1,3}.*)$""")) }.joinToString("\n")
+        } else ""
+    }
+    val domainBypassWhitelist: Flow<String> = dataStore.data.map { prefs ->
+        prefs[DOMAIN_BYPASS_WHITELIST] ?: if (prefs[ROUTE_WHITELIST] == true) {
+            (prefs[BYPASS_ROUTES] ?: "").lineSequence().filter { it.isNotBlank() && !it.trim().matches(Regex("""(?i)^(geoip:|(?:[0-9]{1,3}\.){3}[0-9]{1,3}.*)$""")) }.joinToString("\n")
+        } else ""
+    }
 
     // ═══ Theme Mode ═══
     val hasSeenWelcomeDialog: Flow<Boolean> = dataStore.data
@@ -1116,6 +1130,14 @@ class SettingsStore(context: Context) {
 
     suspend fun saveBypassRoutes(raw: String) {
         dataStore.edit { prefs -> prefs[BYPASS_ROUTES] = raw.trim() }
+    }
+
+    suspend fun saveDomainBypassBlacklist(raw: String) {
+        dataStore.edit { it[DOMAIN_BYPASS_BLACKLIST] = raw.trim() }
+    }
+
+    suspend fun saveDomainBypassWhitelist(raw: String) {
+        dataStore.edit { it[DOMAIN_BYPASS_WHITELIST] = raw.trim() }
     }
 
     suspend fun saveExceptionsMode(packages: String, isWhitelist: Boolean) {

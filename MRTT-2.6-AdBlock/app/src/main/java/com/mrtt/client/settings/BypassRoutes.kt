@@ -150,12 +150,16 @@ object BypassRoutes {
                         Log.d(TAG, "auto-refresh stopped (disabled in settings)")
                         break
                     }
-                    val raw = store.bypassRoutes.first()
+                    val legacy = parseRules(store.bypassRoutes.first()).filter(::isAddressRule)
+                    val blacklist = store.domainBypassBlacklist.first()
+                    val whitelist = store.domainBypassWhitelist.first()
+                    val raw = (legacy + parseRules(blacklist) + parseRules(whitelist)).distinct().joinToString("\n")
                     if (!hasDomainRules(raw)) continue
                     val result = buildAllowedIps(
                         raw, app,
-                        store.routeWhitelist.first(),
+                        false,
                         store.addressWhitelist.first(),
+                        whitelist,
                     )
                     val previous = lastAppliedAllowedIps
                     if (previous != null && result.allowedIps == previous) {
@@ -186,8 +190,10 @@ object BypassRoutes {
         context: Context,
         domainWhitelist: Boolean = false,
         addressWhitelist: Boolean = false,
+        domainWhitelistRaw: String? = null,
     ): BuildResult {
         val rules = limitRules(parseRules(rawRules))
+        val explicitDomainWhitelist = domainWhitelistRaw?.let { parseRules(it).map(String::lowercase).toSet() }
         if (rules.isEmpty()) {
             return BuildResult("0.0.0.0/0", 0, emptyList(), false)
         }
@@ -268,6 +274,8 @@ object BypassRoutes {
             val target = when {
                 isAddress && addressWhitelist -> addressForced
                 isAddress -> addressHoles
+                explicitDomainWhitelist != null && r.rule.lowercase() in explicitDomainWhitelist -> domainForced
+                explicitDomainWhitelist != null -> domainHoles
                 domainWhitelist -> domainForced
                 else -> domainHoles
             }
