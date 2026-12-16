@@ -532,8 +532,16 @@ private suspend fun performDeploy(
                     "APK asset '$assetName' отсутствует. Доступные deploy assets: " +
                         available.filter { it == "deploy.sh" || it.startsWith("server-linux-") || it.startsWith("mdtt-server-linux-") }.sorted().joinToString()
                 }
-                context.assets.open(assetName).use { input ->
-                    FileOutputStream(destination).use { output -> input.copyTo(output) }
+                try {
+                    context.assets.open(assetName).use { input ->
+                        FileOutputStream(destination).use { output -> input.copyTo(output) }
+                    }
+                } catch (e: Exception) {
+                    throw IllegalStateException(
+                        "Не удалось извлечь APK asset '$assetName' (${e.javaClass.simpleName}): " +
+                            (e.message?.takeIf { it.isNotBlank() } ?: "без дополнительного описания"),
+                        e
+                    )
                 }
                 check(destination.isFile && destination.length() > 0L) {
                     "APK asset '$assetName' пуст или не скопирован"
@@ -546,7 +554,7 @@ private suspend fun performDeploy(
             }
             FileOutputStream(adminTokenFile).use { it.write(adminApiToken.toByteArray(Charsets.UTF_8)) }
         } catch (e: Exception) {
-            val detail = e.message ?: e.javaClass.simpleName
+            val detail = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
             DeployManager.writeError("Assets extraction failed: $detail")
             status = "Ошибка: не удалось извлечь ресурс APK: ${detail.take(220)}"
             return@withContext DeployResult(false, message = status)
