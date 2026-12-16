@@ -1,4 +1,4 @@
-name: MRTT Android debug build
+name: MRTT APK builds
 
 on:
   push:
@@ -13,11 +13,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: mrtt-debug-${{ github.ref }}
+  group: mrtt-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build-debug-apk:
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     defaults:
@@ -77,3 +78,82 @@ jobs:
           path: MRTT-2.6-AdBlock/app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
           if-no-files-found: error
           retention-days: 14
+
+  build-and-publish-release:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: MRTT-2.6-AdBlock
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+          cache-dependency-path: MRTT-2.6-AdBlock/**/*.gradle*
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: |
+            MRTT-2.6-AdBlock/go.sum
+            MRTT-2.6-AdBlock/go_client/go.sum
+            MRTT-2.6-AdBlock/mdtt/go.sum
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
+          (yes || true) | "$sdkmanager" --licenses > /dev/null
+          "$sdkmanager" "platforms;android-35" "build-tools;36.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Test Go components
+        run: |
+          go test ./server
+          (cd go_client && go test -ldflags=-checklinkname=0 ./...)
+          (cd mdtt && go test ./...)
+
+      - name: Build APKs for ARM 64-bit, ARM 32-bit, x86_64, and universal
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash gradlew :app:testDebugUnitTest :app:assembleRelease \
+            -PtargetAbis=arm64-v8a,armeabi-v7a,x86_64 \
+            -PmrttPreviewSigning=true --no-daemon
+          outputs=app/build/outputs/apk/release
+          mkdir -p dist
+          cp "$outputs/app-arm64-v8a-release.apk" dist/MRTT-arm64-v8a.apk
+          cp "$outputs/app-armeabi-v7a-release.apk" dist/MRTT-armeabi-v7a.apk
+          cp "$outputs/app-x86_64-release.apk" dist/MRTT-x86_64.apk
+          cp "$outputs/app-universal-release.apk" dist/MRTT-universal.apk
+          sha256sum dist/*.apk > dist/SHA256SUMS.txt
+
+      - name: Publish APK downloads in GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="mrtt-2.6-build-${GITHUB_RUN_NUMBER}"
+          cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
+          MRTT 2.6 preview build from this branch.
+
+          Separate APKs are included for ARM 64-bit (arm64-v8a), ARM 32-bit (armeabi-v7a), x86_64, plus a universal APK and SHA256 checksums.
+
+          This prerelease is signed with the GitHub debug key because the production signing key is not available to this workflow. It is for testing and cannot update an installation signed with the production key.
+          NOTES
+          gh release create "$tag" dist/*.apk dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "MRTT 2.6 preview build ${GITHUB_RUN_NUMBER}" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            --prerelease \
+            --target "$GITHUB_SHA"
