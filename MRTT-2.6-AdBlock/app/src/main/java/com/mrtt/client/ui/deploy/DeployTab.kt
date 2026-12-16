@@ -527,21 +527,44 @@ private suspend fun performDeploy(
         val mdttFile = File(staging, "mdtt-server")
         try {
             fun extractAsset(assetName: String, destination: File) {
-                val available = context.assets.list("").orEmpty().toSet()
-                check(assetName in available) {
-                    "APK asset '$assetName' отсутствует. Доступные deploy assets: " +
-                        available.filter { it == "deploy.sh" || it.startsWith("server-linux-") || it.startsWith("mdtt-server-linux-") }.sorted().joinToString()
-                }
+                var assetManagerFailure: Exception? = null
                 try {
                     context.assets.open(assetName).use { input ->
                         FileOutputStream(destination).use { output -> input.copyTo(output) }
                     }
                 } catch (e: Exception) {
-                    throw IllegalStateException(
-                        "Не удалось извлечь APK asset '$assetName' (${e.javaClass.simpleName}): " +
-                            (e.message?.takeIf { it.isNotBlank() } ?: "без дополнительного описания"),
-                        e
-                    )
+                    assetManagerFailure = e
+                    // Fallback: read the exact ZIP entry from the installed base/split APKs.
+                    // This avoids depending on AssetManager's merged asset index for large Go binaries.
+                    val apkPaths = buildList {
+                        add(context.applicationInfo.sourceDir)
+                        context.applicationInfo.splitSourceDirs?.let { addAll(it.toList()) }
+                    }
+                    var copiedFromApk = false
+                    for (apkPath in apkPaths) {
+                        try {
+                            java.util.zip.ZipFile(apkPath).use { apk ->
+                                val entry = apk.getEntry("assets/$assetName") ?: return@use
+                                apk.getInputStream(entry).use { input ->
+                                    FileOutputStream(destination).use { output -> input.copyTo(output) }
+                                }
+                                copiedFromApk = true
+                            }
+                        } catch (_: Exception) {
+                            // Try the next installed APK/split; report all paths if none contains it.
+                        }
+                        if (copiedFromApk) break
+                    }
+                    if (!copiedFromApk) {
+                        val available = context.assets.list("").orEmpty()
+                        val cause = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                        throw IllegalStateException(
+                            "APK asset '$assetName' could not be read (AssetManager: $cause; " +
+                                "APK files checked: ${apkPaths.size}). Available deploy assets: " +
+                                available.filter { it == "deploy.sh" || it.startsWith("server-linux-") || it.startsWith("mdtt-server-linux-") }.sorted().joinToString(),
+                            assetManagerFailure
+                        )
+                    }
                 }
                 check(destination.isFile && destination.length() > 0L) {
                     "APK asset '$assetName' пуст или не скопирован"
