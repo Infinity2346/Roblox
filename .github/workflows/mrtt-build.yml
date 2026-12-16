@@ -160,9 +160,10 @@ jobs:
           for apk in dist/*.apk; do
             verify_output=$("$apksigner" verify --verbose --print-certs "$apk")
             printf '%s\n' "$verify_output"
-            # The app's minSdk is 28: Android 9+ validates APK Signature Scheme v2/v3.
-            # v1/JAR is a legacy scheme for older Android and is not required to install this app.
-            for scheme in v2 v3; do
+            # minSdk is 28 (Android 9), which supports APK Signature Scheme v3.
+            # v1/v2 are compatibility schemes for older Android; require the v3 signature
+            # used by every supported device, but do not reject a valid v3 APK for v2=false.
+            for scheme in v3; do
               grep -Eq "Verified using ${scheme} scheme.*: true" <<<"$verify_output" || {
                   echo "ERROR: $apk is missing a valid $scheme signature" >&2
                   exit 1
