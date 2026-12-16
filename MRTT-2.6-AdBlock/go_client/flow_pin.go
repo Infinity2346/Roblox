@@ -117,7 +117,7 @@ func (p *flowPinner) send(workers []*WorkerSlot, pkt []byte, now int64) udpDispa
 	}
 
 	f := p.flows[key]
-	if large && f == nil {
+	if large && f == nil && !quic {
 		return udpBulk
 	}
 	if f == nil {
