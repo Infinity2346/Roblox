@@ -1,0 +1,87 @@
+name: Android debug APK
+
+on:
+  push:
+    branches:
+      - dev
+  pull_request:
+    branches:
+      - dev
+      - stable
+  workflow_dispatch:
+
+concurrency:
+  group: android-debug-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-debug-apk:
+    name: Build debug APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: |
+            go.sum
+            go_client/go.sum
+            mdtt/go.sum
+
+      - name: Install Android SDK packages
+        shell: bash
+        # SDK уже стоит на раннере ubuntu-24.04 ($ANDROID_HOME); сторонний
+        # android-actions/setup-android@v3 падал после перевода actions на
+        # Node 24 — ставим нужные пакеты штатным sdkmanager.
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
+          (yes || true) | "$sdkmanager" --licenses > /dev/null
+          "$sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Test Go server and transport
+        run: |
+          go test ./server
+          (cd go_client && go test -ldflags=-checklinkname=0 ./...)
+          (cd mdtt && go test ./...)
+
+      - name: Build Linux cascade client
+        run: |
+          mkdir -p dist/cascade
+          cp app/src/main/assets/cascade.sh dist/cascade/
+          cd go_client
+          CGO_ENABLED=0 go build -trimpath -ldflags=-checklinkname=0 -o ../dist/cascade/mrtt-exit-client-linux-amd64 .
+
+      - name: Upload Linux cascade client
+        uses: actions/upload-artifact@v4
+        with:
+          name: MRTT-linux-amd64-cascade-dev
+          path: dist/cascade/
+          if-no-files-found: error
+
+      - name: Build debug APK
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug -PtargetAbis=arm64-v8a --no-daemon
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MRTT-arm64-v8a-dev
+          path: app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
+          if-no-files-found: error
+          retention-days: 14

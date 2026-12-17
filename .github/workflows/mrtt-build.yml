@@ -1,0 +1,210 @@
+name: MRTT APK builds
+
+on:
+  push:
+    branches:
+      - 'arena/**'
+    paths:
+      - 'MRTT-2.6-AdBlock/**'
+      - '.github/workflows/mrtt-build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mrtt-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-debug-apk:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: MRTT-2.6-AdBlock
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+          cache-dependency-path: MRTT-2.6-AdBlock/**/*.gradle*
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: |
+            MRTT-2.6-AdBlock/go.sum
+            MRTT-2.6-AdBlock/go_client/go.sum
+            MRTT-2.6-AdBlock/mdtt/go.sum
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
+          (yes || true) | "$sdkmanager" --licenses > /dev/null
+          "$sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Test Go components
+        run: |
+          go test ./server
+          (cd go_client && go test -ldflags=-checklinkname=0 ./...)
+          (cd mdtt && go test ./...)
+
+      - name: Build debug APK and run Android unit tests
+        shell: bash
+        run: |
+          log_file="$RUNNER_TEMP/mrtt-gradle-build.log"
+          if ! bash gradlew :app:testDebugUnitTest :app:assembleDebug -PtargetAbis=arm64-v8a --no-daemon --stacktrace >"$log_file" 2>&1; then
+            tail -n 100 "$log_file" | sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' | while IFS= read -r detail; do
+              echo "::error title=Gradle build diagnostics::$detail"
+            done
+            exit 1
+          fi
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MRTT-arm64-v8a-debug
+          path: MRTT-2.6-AdBlock/app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  build-and-publish-release:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: MRTT-2.6-AdBlock
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+          cache-dependency-path: MRTT-2.6-AdBlock/**/*.gradle*
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: |
+            MRTT-2.6-AdBlock/go.sum
+            MRTT-2.6-AdBlock/go_client/go.sum
+            MRTT-2.6-AdBlock/mdtt/go.sum
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
+          (yes || true) | "$sdkmanager" --licenses > /dev/null
+          "$sdkmanager" "platforms;android-35" "build-tools;36.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Test Go components
+        run: |
+          go test ./server
+          (cd go_client && go test -ldflags=-checklinkname=0 ./...)
+          (cd mdtt && go test ./...)
+
+      - name: Configure persistent Android release signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s mrtt-public-release.p12
+          cat > local.properties <<'EOF'
+          KEYSTORE_FILE=../mrtt-public-release.p12
+          KEYSTORE_PASSWORD=mrtt-public-preview-key
+          KEY_ALIAS=mrtt-release
+          KEY_PASSWORD=mrtt-public-preview-key
+          EOF
+
+      - name: Build APKs for ARM 64-bit, ARM 32-bit, x86_64, and universal
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash gradlew :app:testDebugUnitTest :app:assembleRelease \
+            -PtargetAbis=arm64-v8a,armeabi-v7a,x86_64 --no-daemon
+          ./app/src/main/assets/server-linux-amd64 --version
+          outputs=app/build/outputs/apk/release
+          mkdir -p dist
+          cp "$outputs/app-arm64-v8a-release.apk" dist/MRTT-arm64-v8a.apk
+          cp "$outputs/app-armeabi-v7a-release.apk" dist/MRTT-armeabi-v7a.apk
+          cp "$outputs/app-x86_64-release.apk" dist/MRTT-x86_64.apk
+          cp "$outputs/app-universal-release.apk" dist/MRTT-universal.apk
+          apksigner="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          required_assets=(
+            assets/deploy.sh
+            assets/server-linux-amd64
+            assets/server-linux-arm64
+            assets/server-linux-armv7
+            assets/mdtt-server-linux-amd64
+            assets/mdtt-server-linux-arm64
+            assets/mdtt-server-linux-armv7
+          )
+          for apk in dist/*.apk; do
+            verify_output=$("$apksigner" verify --verbose --print-certs "$apk")
+            printf '%s\n' "$verify_output"
+            # minSdk is 28 (Android 9), which supports APK Signature Scheme v3.
+            # v1/v2 are compatibility schemes for older Android; require the v3 signature
+            # used by every supported device, but do not reject a valid v3 APK for v2=false.
+            for scheme in v3; do
+              grep -Eq "Verified using ${scheme} scheme.*: true" <<<"$verify_output" || {
+                  echo "ERROR: $apk is missing a valid $scheme signature" >&2
+                  exit 1
+                }
+            done
+            apk_entries="$RUNNER_TEMP/$(basename "$apk").entries"
+            unzip -Z1 "$apk" > "$apk_entries"
+            for asset in "${required_assets[@]}"; do
+              if ! grep -Fx "$asset" "$apk_entries" >/dev/null; then
+                echo "ERROR: $apk does not contain required $asset" >&2
+                exit 1
+              fi
+            done
+          done
+          sha256sum dist/*.apk > dist/SHA256SUMS.txt
+
+      - name: Publish APK downloads in GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="mrtt-2.6-build-${GITHUB_RUN_NUMBER}"
+          cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
+          MRTT preview build from this branch.
+
+          Separate APKs are included for ARM 64-bit (arm64-v8a), ARM 32-bit (armeabi-v7a), x86_64, plus a universal APK and SHA256 checksums. APK signing is verified with apksigner before publishing.
+
+          The preview signing key is committed in this repository as requested. It is public and must not be reused for sensitive or production distribution.
+          NOTES
+          log_file="$RUNNER_TEMP/gh-release.log"
+          if ! gh release create "$tag" dist/*.apk dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "MRTT 2.6 preview build ${GITHUB_RUN_NUMBER}" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            --prerelease \
+            --target "$GITHUB_SHA" >"$log_file" 2>&1; then
+            cat "$log_file" >&2
+            tail -n 40 "$log_file" | sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g' | while IFS= read -r detail; do
+              echo "::error title=GitHub release publish failed::$detail"
+            done
+            exit 1
+          fi
+          cat "$log_file"

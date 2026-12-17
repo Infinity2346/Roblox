@@ -1,0 +1,6 @@
+-keep class com.jcraft.jsch.** { *; }
+-keep class com.mwiede.jsch.** { *; }
+-dontwarn com.jcraft.jsch.**
+-dontwarn com.mwiede.jsch.**
+-keep class org.bouncycastle.** { *; }
+-dontwarn org.bouncycastle.**

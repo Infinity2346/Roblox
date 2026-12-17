@@ -1,0 +1,709 @@
+package com.mrtt.client
+
+import android.content.Context
+import android.util.Log
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Правила обхода VPN: IP / CIDR / wildcard IP / домены.
+ * На выходе — AllowedIPs = 0.0.0.0/0 минус исключённые префиксы.
+ *
+ * Примеры строк:
+ *   1.2.3.4
+ *   10.0.0.0/8
+ *   111.222.*.*
+ *   ozon.ru
+ *   *.ozon.ru   (резолвит ozon.ru и www.ozon.ru)
+ *
+ * Домены резолвятся несколькими DNS (настройка + CF/Google), иначе браузер
+ * может получить другие A-записи и сайт всё равно пойдёт через VPN.
+ */
+object BypassRoutes {
+    private const val TAG = "BypassRoutes"
+    /**
+     * Предохранитель от неконтролируемых импортов. Раньше список молча обрезался до 1000,
+     * из-за чего большие списки доменов теряли записи при сохранении. Лимит поднят с большим
+     * запасом; фактический размер IPv4-маршрутов всё равно ограничивается ниже для безопасности
+     * Binder/AllowedIPs.
+     */
+    const val MAX_RULES = 100_000
+    /** Макс. число IP/сетей-дыр после DNS (несколько A на домен). */
+    private const val MAX_EXCLUDE_PREFIXES = 3000
+    /** Лимит префиксов AllowedIPs после вычитания. Больше → Binder/TransactionTooLarge. */
+    private const val MAX_ALLOWED_PREFIXES = 5000
+    private const val MAX_PARALLEL_DNS_RULES = 64
+
+    private val resolveCache = ConcurrentHashMap<String, Pair<Long, Set<Ipv4Cidr>>>()
+    private const val RESOLVE_TTL_MS = 5 * 60 * 1000L
+    /** Ограничиваем память, если импортирован очень большой каталог доменов. */
+    private const val MAX_CACHED_RESOLUTIONS = 20_000
+
+    /** Как часто переспрашивать DNS доменов, пока VPN поднят. */
+    const val AUTO_REFRESH_INTERVAL_MS = 20 * 60 * 1000L
+
+    @Volatile
+    private var lastAppliedAllowedIps: String? = null
+    private var autoRefreshJob: Job? = null
+
+    data class BuildResult(
+        val allowedIps: String,
+        val excludeCount: Int,
+        val unresolved: List<String>,
+        val truncated: Boolean,
+        /** Краткие строки «host → ip, ip» для подсказки в UI. */
+        val resolvedPreview: List<String> = emptyList(),
+        val geoErrors: List<String> = emptyList(),
+    )
+
+    /** Домены YouTube не должны попадать в список обхода из RU/других каталогов. */
+    fun isYouTubeRule(rule: String): Boolean {
+        val host = normalizeRuleInput(rule)
+            .removePrefix("*.").removePrefix(".").lowercase().trimEnd('.')
+        return host == "youtube.com" || host.endsWith(".youtube.com") ||
+            host == "youtu.be" || host.endsWith(".youtu.be") ||
+            host == "youtube.googleapis.com" ||
+            host.endsWith(".youtube.googleapis.com") ||
+            host == "youtubei.googleapis.com" ||
+            host.endsWith(".youtubei.googleapis.com") ||
+            host == "googlevideo.com" || host.endsWith(".googlevideo.com") ||
+            host == "ytimg.com" || host.endsWith(".ytimg.com") ||
+            host == "ggpht.com" || host.endsWith(".ggpht.com")
+    }
+
+    fun parseRules(raw: String): List<String> {
+        return raw.lineSequence()
+            .map { it.substringBefore('#').trim() }
+            .map { normalizeRuleInput(it) }
+            .filter { it.isNotEmpty() && !isYouTubeRule(it) }
+            .distinct()
+            .toList()
+    }
+
+    /** Обрезает список до [MAX_RULES] (сохранение / импорт). */
+    fun limitRules(rules: List<String>): List<String> = rules.take(MAX_RULES)
+
+    /** https://whoer.net/ru → whoer.net */
+    fun normalizeRuleInput(raw: String): String {
+        var s = raw.trim()
+        if (s.isEmpty()) return s
+        if (s.startsWith("http://", ignoreCase = true) || s.startsWith("https://", ignoreCase = true)) {
+            s = runCatching {
+                android.net.Uri.parse(s).host?.trim().orEmpty()
+            }.getOrDefault("")
+            if (s.isEmpty()) return raw.trim()
+        } else if ('/' in s && parseCidr(s) == null) {
+            s = s.substringBefore('/').trim()
+        }
+        return s.trim().trimEnd('.')
+    }
+
+    fun hasDomainRules(raw: String): Boolean {
+        return parseRules(raw).any { GeoDatabases.kindOf(it) == GeoKind.SITE || domainLookupHosts(it) != null }
+    }
+
+    fun noteAppliedAllowedIps(allowedIps: String) {
+        lastAppliedAllowedIps = allowedIps
+    }
+
+    fun clearResolveCache() {
+        resolveCache.clear()
+    }
+
+    /**
+     * Пока VPN активен — раз в [AUTO_REFRESH_INTERVAL_MS] заново резолвит домены
+     * (если в настройках включён автоперерезолв).
+     * Если набор IP изменился, вызывает [onIpsChanged] (обычно reload WireGuard).
+     */
+    fun startAutoRefresh(
+        scope: CoroutineScope,
+        appContext: Context,
+        onIpsChanged: suspend () -> Unit
+    ) {
+        stopAutoRefresh()
+        val app = appContext.applicationContext
+        autoRefreshJob = scope.launch(Dispatchers.IO) {
+            val store = SettingsStore(app)
+            if (!store.bypassAutoRefresh.first()) {
+                Log.d(TAG, "auto-refresh skipped (disabled in settings)")
+                return@launch
+            }
+            Log.d(TAG, "auto-refresh started every ${AUTO_REFRESH_INTERVAL_MS / 1000}s")
+            while (isActive) {
+                delay(AUTO_REFRESH_INTERVAL_MS)
+                try {
+                    if (!store.bypassAutoRefresh.first()) {
+                        Log.d(TAG, "auto-refresh stopped (disabled in settings)")
+                        break
+                    }
+                    val legacy = parseRules(store.bypassRoutes.first()).filter(::isAddressRule)
+                    val blacklist = store.domainBypassBlacklist.first()
+                    val whitelist = store.domainBypassWhitelist.first()
+                    val raw = (legacy + parseRules(blacklist) + parseRules(whitelist)).distinct().joinToString("\n")
+                    if (!hasDomainRules(raw)) continue
+                    val result = buildAllowedIps(
+                        raw, app,
+                        false,
+                        store.addressWhitelist.first(),
+                        whitelist,
+                    )
+                    val previous = lastAppliedAllowedIps
+                    if (previous != null && result.allowedIps == previous) {
+                        Log.d(TAG, "auto-refresh: IPs unchanged (${result.excludeCount} excludes)")
+                        continue
+                    }
+                    Log.i(
+                        TAG,
+                        "auto-refresh: IPs changed (excludes=${result.excludeCount}), reloading WG"
+                    )
+                    onIpsChanged()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "auto-refresh failed: ${e.message}")
+                }
+            }
+        }
+    }
+
+    fun stopAutoRefresh() {
+        autoRefreshJob?.cancel()
+        autoRefreshJob = null
+    }
+
+    fun buildAllowedIps(
+        rawRules: String,
+        context: Context,
+        domainWhitelist: Boolean = false,
+        addressWhitelist: Boolean = false,
+        domainWhitelistRaw: String? = null,
+    ): BuildResult {
+        val rules = limitRules(parseRules(rawRules))
+        val explicitDomainWhitelist = domainWhitelistRaw?.let { parseRules(it).map(String::lowercase).toSet() }
+        if (rules.isEmpty()) {
+            return BuildResult("0.0.0.0/0", 0, emptyList(), false)
+        }
+
+        val app = context.applicationContext
+        val goDnsArg = runBlocking(Dispatchers.IO) {
+            SettingsStore(app).resolveGoDnsArg()
+        }
+
+        // Параллельный резолв всех доменных правил
+        data class RuleResult(
+            val rule: String,
+            val cidrs: List<Ipv4Cidr>?,  // null = не домен / не резолвится
+            val isDomain: Boolean,
+            val geoError: String? = null,
+        )
+
+        val ruleResults: List<RuleResult> = runBlocking(Dispatchers.IO) {
+            coroutineScope {
+                val semaphore = Semaphore(MAX_PARALLEL_DNS_RULES)
+                rules.map { rule ->
+                    async {
+                        val kind = GeoDatabases.kindOf(rule)
+                        if (kind != null) {
+                            val entries = try {
+                                GeoDatabases(app).entries(rule,
+                                    if (kind == GeoKind.IP) MAX_EXCLUDE_PREFIXES else 64)
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                return@async RuleResult(rule, null, false,
+                                    "$rule — " + (e.message ?: "Ошибка чтения геобазы"))
+                            }
+                            val resolved = runCatching {
+                                if (kind == GeoKind.IP) entries.mapNotNull(::parseCidr)
+                                else semaphore.withPermit {
+                                    resolveHosts(goDnsArg, entries.flatMap { domainLookupHosts(it).orEmpty() }).toList()
+                                }
+                            }.getOrNull()
+                            return@async RuleResult(rule, resolved?.ifEmpty { null }, kind == GeoKind.SITE)
+                        }
+                        val parsed = parseRule(rule)
+                        if (parsed != null) {
+                            return@async RuleResult(rule, parsed, false)
+                        }
+                        val hosts = domainLookupHosts(rule)
+                            ?: return@async RuleResult(rule, null, false)
+                        val resolved = semaphore.withPermit {
+                            resolveHosts(goDnsArg, hosts)
+                        }
+                        RuleResult(rule, resolved.toList().ifEmpty { null }, true)
+                    }
+                }.awaitAll()
+            }
+        }
+
+        // Домены и IP-адреса имеют свои независимые режимы ЧС/БС.
+        val domainHoles = linkedSetOf<Ipv4Cidr>()
+        val addressHoles = linkedSetOf<Ipv4Cidr>()
+        val domainForced = linkedSetOf<Ipv4Cidr>()
+        val addressForced = linkedSetOf<Ipv4Cidr>()
+        val unresolved = mutableListOf<String>()
+        val resolvedPreview = mutableListOf<String>()
+        var truncated = false
+
+        val geoErrors = ruleResults.mapNotNull { it.geoError }
+        for (r in ruleResults) {
+            if (r.geoError != null) continue
+            if (domainHoles.size + addressHoles.size + domainForced.size + addressForced.size >= MAX_EXCLUDE_PREFIXES) {
+                truncated = true
+                break
+            }
+            if (r.cidrs == null) {
+                unresolved.add(r.rule)
+                continue
+            }
+            val isAddress = isAddressRule(r.rule)
+            val target = when {
+                isAddress && addressWhitelist -> addressForced
+                isAddress -> addressHoles
+                explicitDomainWhitelist != null && r.rule.lowercase() in explicitDomainWhitelist -> domainForced
+                explicitDomainWhitelist != null -> domainHoles
+                domainWhitelist -> domainForced
+                else -> domainHoles
+            }
+            target.addAll(r.cidrs)
+            if (r.isDomain && resolvedPreview.size < 4) {
+                resolvedPreview.add(
+                    "${r.rule} → ${r.cidrs.take(4).joinToString { it.toString() }}"
+                )
+            }
+        }
+
+        val cappedDomainHoles = domainHoles.take(MAX_EXCLUDE_PREFIXES)
+        val cappedAddressHoles = addressHoles.take(MAX_EXCLUDE_PREFIXES)
+        val cappedDomainForced = domainForced.take(MAX_EXCLUDE_PREFIXES)
+        val cappedAddressForced = addressForced.take(MAX_EXCLUDE_PREFIXES)
+        if (domainHoles.size > cappedDomainHoles.size || addressHoles.size > cappedAddressHoles.size ||
+            domainForced.size > cappedDomainForced.size || addressForced.size > cappedAddressForced.size) {
+            truncated = true
+        }
+
+        val holes = (cappedDomainHoles + cappedAddressHoles).distinct()
+        val forced = (cappedDomainForced + cappedAddressForced).distinct()
+        // ЧС: всё, кроме дыр. БС: только принудительно выбранные подсети минус дыры.
+        var allowed = if (forced.isNotEmpty()) subtractCidrs(forced, holes) else complementCidrs(holes)
+        var appliedExcludes = holes.size
+        if (allowed.size > MAX_ALLOWED_PREFIXES) {
+            truncated = true
+            allowed = allowed.take(MAX_ALLOWED_PREFIXES)
+            appliedExcludes = MAX_ALLOWED_PREFIXES
+            Log.w(TAG, "AllowedIPs limit: applied $appliedExcludes prefixes (allowed=${allowed.size})")
+        }
+
+        if (allowed.isEmpty()) {
+            Log.w(TAG, "Bypass rules excluded entire IPv4 space; falling back to 0.0.0.0/0")
+            return BuildResult("0.0.0.0/0", appliedExcludes, unresolved, true, geoErrors = geoErrors)
+        }
+
+        Log.d(
+            TAG,
+            "bypass excludes=${holes.size} applied=$appliedExcludes allowed=${allowed.size} unresolved=${unresolved.size} truncated=$truncated"
+        )
+        return BuildResult(
+            allowedIps = allowed.joinToString(", ") { it.toString() },
+            excludeCount = appliedExcludes,
+            unresolved = unresolved,
+            truncated = truncated,
+            resolvedPreview = resolvedPreview,
+            geoErrors = geoErrors,
+        )
+    }
+
+    internal suspend fun panelAllowedIps(routing: org.json.JSONObject, context: Context): String? =
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            fun values(key: String): List<String> {
+                val items = routing.optJSONArray(key) ?: return emptyList()
+                return (0 until items.length()).map(items::getString)
+            }
+            val databases = GeoDatabases(context)
+            val domains = values("domains").flatMap { rule ->
+                if (GeoDatabases.kindOf(rule) == GeoKind.SITE) databases.entries(rule, 64) else listOf(rule)
+            }
+            val ips = values("ips").flatMap { rule ->
+                if (GeoDatabases.kindOf(rule) == GeoKind.IP) databases.entries(rule, MAX_EXCLUDE_PREFIXES) else listOf(rule)
+            }
+            if (domains.isEmpty() && ips.isEmpty()) return@withContext null
+            val dns = SettingsStore(context).resolveGoDnsArg()
+            val domainCidrs = domains.flatMap { host ->
+                resolveHosts(dns, domainLookupHosts(host) ?: listOf(host)).also {
+                    check(it.isNotEmpty()) { "App routing: не удалось разрешить домен $host" }
+                }
+            }
+            val ipCidrs = ips.flatMap { rule ->
+                if ('-' in rule) {
+                    val start = requireNotNull(parseIpv4(rule.substringBefore('-')))
+                    val end = requireNotNull(parseIpv4(rule.substringAfter('-')))
+                    require(start <= end)
+                    rangeToCidrs(start, end)
+                } else {
+                    listOf(requireNotNull(parseCidr(rule)))
+                }
+            }
+            val include = mutableListOf<Ipv4Cidr>()
+            val exclude = mutableListOf<Ipv4Cidr>()
+            val domainsOnly = routing.optString("domains_mode") == "tunnel"
+            val ipsOnly = routing.optString("ips_mode") == "tunnel"
+            (if (domainsOnly) include else exclude).addAll(domainCidrs)
+            (if (ipsOnly) include else exclude).addAll(ipCidrs)
+            val allowed = if (domainsOnly || ipsOnly) {
+                var routes = mergeCidrs(include)
+                for (hole in exclude.distinct()) {
+                    routes = routes.flatMap { it.subtract(hole) }
+                    require(routes.size <= MAX_ALLOWED_PREFIXES) { "App routing: слишком много маршрутов" }
+                }
+                routes
+            } else {
+                complementCidrs(exclude)
+            }
+            check(allowed.isNotEmpty() && allowed.size <= MAX_ALLOWED_PREFIXES) {
+                "App routing: нет допустимых маршрутов или превышен лимит"
+            }
+            allowed.joinToString(", ")
+        }
+
+    /** Правило-адрес (IP, подсеть, маска со звёздочкой), а не домен: для счётчиков на экране «Маршрут». */
+    fun isAddressRule(rule: String): Boolean = GeoDatabases.kindOf(rule) == GeoKind.IP || parseRule(rule.trim()) != null
+
+    private fun parseRule(rule: String): List<Ipv4Cidr>? {
+        parseCidr(rule)?.let { return listOf(it) }
+        parseIpWildcard(rule)?.let { return listOf(it) }
+        return null
+    }
+
+    /** Домен или *.domain → список хостов для DNS. */
+    private fun domainLookupHosts(rule: String): List<String>? {
+        var host = normalizeRuleInput(rule).lowercase(Locale.US)
+        if (host.startsWith("*.")) {
+            host = host.removePrefix("*.")
+            if (!isDomainName(host)) return null
+            // Явный wildcard: apex + www
+            return listOf(host, "www.$host")
+        }
+        if (!isDomainName(host)) return null
+        // Только то, что написал пользователь — иначе www.* раздувает AllowedIPs
+        return listOf(host)
+    }
+
+    private fun isDomainName(host: String): Boolean {
+        if (host.length !in 1..253) return false
+        if (host.startsWith(".") || host.endsWith(".") || ".." in host) return false
+        if (!host.contains('.')) return false
+        val labels = host.split('.')
+        if (labels.any { it.isEmpty() || it.length > 63 }) return false
+        if (labels.any { !it.matches(Regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")) }) return false
+        val tld = labels.last()
+        return tld.any { it.isLetter() }
+    }
+
+    private fun resolveHosts(goDnsArg: String, hosts: List<String>): Set<Ipv4Cidr> {
+        val now = System.currentTimeMillis()
+        val out = linkedSetOf<Ipv4Cidr>()
+        for (host in hosts) {
+            val cacheKey = "$goDnsArg|$host"
+            val cached = resolveCache[cacheKey]
+            if (cached != null && now - cached.first < RESOLVE_TTL_MS && cached.second.isNotEmpty()) {
+                out.addAll(cached.second)
+                continue
+            }
+            val addrs = runCatching {
+                AppDnsResolver.lookupAForBypass(goDnsArg, host)
+            }.getOrElse {
+                Log.w(TAG, "bypass DNS resolve failed for $host: ${it.message}")
+                emptySet()
+            }
+            val effective = if (addrs.isNotEmpty()) {
+                addrs
+            } else {
+                // при сбое DNS (часто при уже поднятом VPN) оставляем прошлые IP
+                val stale = cached?.second.orEmpty()
+                if (stale.isEmpty()) {
+                    Log.w(TAG, "bypass DNS empty for $host, no stale cache")
+                } else {
+                    Log.w(TAG, "bypass DNS empty for $host, keep ${stale.size} stale IP(s)")
+                }
+                stale
+            }
+            if (effective.isNotEmpty()) {
+                // Не держим бесконечно весь DNS-кэш при импорте больших каталогов.
+                if (resolveCache.size >= MAX_CACHED_RESOLUTIONS) {
+                    resolveCache.entries.removeIf { now - it.value.first >= RESOLVE_TTL_MS }
+                    if (resolveCache.size >= MAX_CACHED_RESOLUTIONS) {
+                        resolveCache.keys.firstOrNull()?.let(resolveCache::remove)
+                    }
+                }
+                resolveCache[cacheKey] = now to effective
+                out.addAll(effective)
+            }
+        }
+        return out
+    }
+
+    private fun parseCidr(raw: String): Ipv4Cidr? {
+        val s = raw.trim()
+        val slash = s.indexOf('/')
+        if (slash < 0) {
+            val ip = parseIpv4(s) ?: return null
+            return Ipv4Cidr(ip, 32)
+        }
+        val ip = parseIpv4(s.substring(0, slash)) ?: return null
+        val prefix = s.substring(slash + 1).toIntOrNull() ?: return null
+        if (prefix !in 0..32) return null
+        return Ipv4Cidr(ip, prefix).networkCidr()
+    }
+
+    private fun parseIpWildcard(raw: String): Ipv4Cidr? {
+        val parts = raw.trim().split('.')
+        if (parts.size != 4) return null
+        if (parts.none { it == "*" }) return null
+        var network = 0L
+        var prefix = 0
+        var seenStar = false
+        for (i in 0..3) {
+            val p = parts[i]
+            if (p == "*") {
+                seenStar = true
+                continue
+            }
+            if (seenStar) return null
+            val o = p.toIntOrNull() ?: return null
+            if (o !in 0..255) return null
+            network = network or (o.toLong() shl (24 - 8 * i))
+            prefix = (i + 1) * 8
+        }
+        return Ipv4Cidr(network, prefix).networkCidr()
+    }
+
+    private fun parseIpv4(s: String): Long? {
+        val parts = s.split('.')
+        if (parts.size != 4) return null
+        var ip = 0L
+        for (i in 0..3) {
+            val o = parts[i].toIntOrNull() ?: return null
+            if (o !in 0..255) return null
+            ip = ip or (o.toLong() shl (24 - 8 * i))
+        }
+        return ip
+    }
+
+    /** [base] минус [holes] — компактный список CIDR для режима БС. */
+    private fun subtractCidrs(base: Collection<Ipv4Cidr>, holes: Collection<Ipv4Cidr>): List<Ipv4Cidr> {
+        if (holes.isEmpty()) return mergeCidrs(base.toList())
+        var result = mergeCidrs(base.toList())
+        for (hole in holes) {
+            val next = ArrayList<Ipv4Cidr>(result.size * 2)
+            for (cidr in result) next.addAll(cidr.subtract(hole))
+            result = mergeCidrs(next)
+            if (result.isEmpty()) break
+        }
+        return result
+    }
+
+    /**
+     * 0.0.0.0/0 минус [holes] → компактный список CIDR для AllowedIPs.
+     * Гораздо меньше префиксов, чем поштучный subtract+split.
+     */
+    private fun complementCidrs(holes: Collection<Ipv4Cidr>): List<Ipv4Cidr> {
+        if (holes.isEmpty()) return listOf(Ipv4Cidr.ALL)
+
+        // Сводим дыры к непересекающимся диапазонам [start, end]
+        val ranges = holes.map { h ->
+            val n = h.networkCidr()
+            val start = n.network
+            val hostBits = 32 - n.prefixLen
+            val size = if (hostBits >= 32) 0x1_0000_0000L else (1L shl hostBits)
+            start to (start + size - 1)
+        }.sortedBy { it.first }
+
+        val merged = ArrayList<Pair<Long, Long>>(ranges.size)
+        for ((start, end) in ranges) {
+            if (merged.isEmpty() || start > merged.last().second + 1) {
+                merged.add(start to end)
+            } else {
+                val prev = merged.removeAt(merged.lastIndex)
+                merged.add(prev.first to maxOf(prev.second, end))
+            }
+        }
+
+        val out = ArrayList<Ipv4Cidr>(merged.size * 2 + 2)
+        var cursor = 0L
+        for ((start, end) in merged) {
+            if (cursor < start) {
+                out.addAll(rangeToCidrs(cursor, start - 1))
+            }
+            cursor = end + 1
+            if (cursor > 0xFFFF_FFFFL) break
+        }
+        if (cursor <= 0xFFFF_FFFFL) {
+            out.addAll(rangeToCidrs(cursor, 0xFFFF_FFFFL))
+        }
+        return out
+    }
+
+    /** Максимальные CIDR, покрывающие включительный диапазон IP. */
+    private fun rangeToCidrs(start: Long, end: Long): List<Ipv4Cidr> {
+        if (start > end) return emptyList()
+        // Полное пространство
+        if (start == 0L && end == 0xFFFF_FFFFL) return listOf(Ipv4Cidr.ALL)
+
+        val out = ArrayList<Ipv4Cidr>(8)
+        var cur = start
+        while (cur <= end) {
+            val remaining = end - cur + 1
+            // Крупнейший блок-степень-двойки, выровненный по cur и ≤ remaining.
+            // Нельзя делать 1L shl 32 — у Long сдвиг маскируется до 6 бит.
+            val alignBits = when {
+                cur == 0L -> 31
+                else -> cur.countTrailingZeroBits().coerceAtMost(31)
+            }
+            var lenBits = 0
+            while (lenBits < alignBits) {
+                val nextSize = 1L shl (lenBits + 1)
+                if (nextSize > remaining) break
+                lenBits++
+            }
+            val block = 1L shl lenBits
+            out.add(Ipv4Cidr(cur, 32 - lenBits))
+            cur += block
+        }
+        return out
+    }
+
+    private fun mergeCidrs(list: List<Ipv4Cidr>): List<Ipv4Cidr> {
+        if (list.isEmpty()) return emptyList()
+        val sorted = list.map { it.networkCidr() }.distinct().sortedWith(
+            compareBy<Ipv4Cidr> { it.prefixLen }.thenBy { it.network }
+        )
+        // Collapse: remove ranges fully contained in a broader one.
+        val kept = mutableListOf<Ipv4Cidr>()
+        for (c in sorted.sortedBy { it.prefixLen }) {
+            if (kept.any { it.contains(c) }) continue
+            kept.removeAll { c.contains(it) }
+            kept.add(c)
+        }
+        // Try pairwise merge of siblings.
+        var changed = true
+        var cur = kept.sortedWith(compareBy({ it.network }, { it.prefixLen })).toMutableList()
+        while (changed) {
+            changed = false
+            val next = mutableListOf<Ipv4Cidr>()
+            var i = 0
+            while (i < cur.size) {
+                if (i + 1 < cur.size) {
+                    val a = cur[i]
+                    val b = cur[i + 1]
+                    val merged = a.tryMerge(b)
+                    if (merged != null) {
+                        next.add(merged)
+                        i += 2
+                        changed = true
+                        continue
+                    }
+                }
+                next.add(cur[i])
+                i++
+            }
+            cur = next
+        }
+        return cur.sortedWith(compareBy({ it.network }, { it.prefixLen }))
+    }
+}
+
+/** IPv4 CIDR as network address (host bits zeroed) + prefix length. */
+data class Ipv4Cidr(val network: Long, val prefixLen: Int) {
+    init {
+        require(prefixLen in 0..32)
+        require(network in 0..0xFFFF_FFFFL)
+    }
+
+    fun networkCidr(): Ipv4Cidr = Ipv4Cidr(network and mask(), prefixLen)
+
+    fun mask(): Long = if (prefixLen == 0) 0L else (-1L shl (32 - prefixLen)) and 0xFFFF_FFFFL
+
+    fun contains(other: Ipv4Cidr): Boolean {
+        if (prefixLen > other.prefixLen) return false
+        return (other.network and mask()) == network
+    }
+
+    fun overlaps(other: Ipv4Cidr): Boolean = contains(other) || other.contains(this)
+
+    fun subtract(hole: Ipv4Cidr): List<Ipv4Cidr> {
+        val self = networkCidr()
+        val h = hole.networkCidr()
+        if (!self.overlaps(h)) return listOf(self)
+        if (h.contains(self)) return emptyList()
+        // Split self until hole is carved out.
+        val result = ArrayList<Ipv4Cidr>(8)
+        val queue = ArrayDeque<Ipv4Cidr>()
+        queue.add(self)
+        while (queue.isNotEmpty()) {
+            val cur = queue.removeFirst()
+            if (!cur.overlaps(h)) {
+                result.add(cur)
+                continue
+            }
+            if (h.contains(cur)) continue
+            if (cur.prefixLen >= 32) continue
+            val (left, right) = cur.split()
+            queue.add(left)
+            queue.add(right)
+        }
+        return result
+    }
+
+    fun split(): Pair<Ipv4Cidr, Ipv4Cidr> {
+        require(prefixLen < 32)
+        val bit = 1L shl (31 - prefixLen)
+        val left = Ipv4Cidr(network, prefixLen + 1)
+        val right = Ipv4Cidr(network or bit, prefixLen + 1)
+        return left to right
+    }
+
+    fun tryMerge(other: Ipv4Cidr): Ipv4Cidr? {
+        if (prefixLen != other.prefixLen || prefixLen == 0) return null
+        val parentLen = prefixLen - 1
+        val parentMask = if (parentLen == 0) 0L else (-1L shl (32 - parentLen)) and 0xFFFF_FFFFL
+        if ((network and parentMask) != (other.network and parentMask)) return null
+        val bit = 1L shl (31 - parentLen)
+        if ((network xor other.network) != bit) return null
+        return Ipv4Cidr(network and parentMask, parentLen)
+    }
+
+    override fun toString(): String {
+        val a = ((network ushr 24) and 0xff).toInt()
+        val b = ((network ushr 16) and 0xff).toInt()
+        val c = ((network ushr 8) and 0xff).toInt()
+        val d = (network and 0xff).toInt()
+        return "$a.$b.$c.$d/$prefixLen"
+    }
+
+    companion object {
+        val ALL = Ipv4Cidr(0, 0)
+
+        fun fromAddress(bytes: ByteArray): Ipv4Cidr {
+            require(bytes.size == 4)
+            var ip = 0L
+            for (i in 0..3) {
+                ip = ip or ((bytes[i].toLong() and 0xff) shl (24 - 8 * i))
+            }
+            return Ipv4Cidr(ip, 32)
+        }
+    }
+}
